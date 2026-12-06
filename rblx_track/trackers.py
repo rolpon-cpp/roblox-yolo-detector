@@ -1,0 +1,656 @@
+# This script was written by Claude Opus 5.5.
+"""Registered trackers.
+
+botsort  : Ultralytics BoT-SORT fed with our detections, appearance embeddings and camera warps (layer 1 alone).
+memory   : BoT-SORT + an identity memory with a learned decision (an earlier tracker; kept for reference, no config
+           or classifier ships with it).
+groups   : the grouping tracker, Starfish+ (configs/starfish_plus.json and configs/starfish_plus_fast.json): identities
+           by grouping all track pieces with a learned same-player probability and DINOv2 recognition looks.
+
+How the memory runs live: BoT-SORT runs every frame. Every `every` seconds the memory decisions (and the grouping) are
+redone on everything seen so far, which is what the offline tests scored. Between two such updates a track keeps the
+identity it got at the last update; a track that started since then shows its own new number (settled = False)."""
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import yaml
+
+from . import memory as MEM
+from .core import BaseTracker, FrameInput, Tracks, register
+
+
+def iou(a, b):
+    a, b = np.asarray(a, np.float64).reshape(-1, 4), np.asarray(b, np.float64).reshape(-1, 4)
+    x1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    y1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    x2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    y2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    aa = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    bb = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / np.maximum(aa[:, None] + bb[None] - inter, 1e-9)
+
+
+class BotSortLayer:
+    """BoT-SORT (Ultralytics) with appearance embeddings and camera warps given from outside"""
+
+    def __init__(self, proximity=0.05, appearance=0.9, buffer=30, high=0.25, new=0.25):
+        from ultralytics.trackers.bot_sort import BOTSORT
+        from ultralytics.utils import ROOT
+        cfg = yaml.safe_load((ROOT / "cfg" / "trackers" / "botsort.yaml").read_text(encoding="utf-8"))
+        cfg.update({"with_reid": False, "proximity_thresh": proximity, "appearance_thresh": appearance,
+                    "track_buffer": buffer, "track_high_thresh": high, "new_track_thresh": new})
+        self.tr = BOTSORT(SimpleNamespace(**cfg))
+        self.tr.args.with_reid = True
+        self.tr.encoder = lambda feats, _dets: [f for f in feats]
+        self._warp = np.eye(2, 3)
+        self.tr.gmc = SimpleNamespace(method="given", apply=lambda _i, _d: self._warp, reset_params=lambda: None)
+        self._dummy = np.zeros((1, 1, 3), np.uint8)
+
+    def update(self, x: FrameInput):
+        from ultralytics.engine.results import Boxes
+        d = np.asarray(x.boxes, np.float32).reshape(-1, 5)
+        e = x.embs
+        if e is None or not len(e):
+            e = np.zeros((len(d), 512), np.float32)
+        self._warp = np.eye(2, 3) if x.warp is None else np.asarray(x.warp)
+        shape = x.image.shape[:2] if x.image is not None else (1080, 1920)
+        data = np.c_[d[:, :5], np.zeros(len(d))] if len(d) else np.zeros((0, 6), np.float32)
+        out = self.tr.update(Boxes(data, shape), self._dummy, feats=e if len(d) else None)
+        return np.asarray(out, np.float64).reshape(-1, 8)       # x1 y1 x2 y2 id score cls idx
+
+
+@register("botsort")
+class BotSortTracker(BaseTracker):
+    needs = ("embs", "warp")
+
+    def __init__(self, botsort=None, fps=30, **cfg):
+        super().__init__(**cfg)
+        self.bs_cfg, self.fps = botsort or {}, fps
+        self.reset()
+
+    def reset(self):
+        self.l1 = BotSortLayer(**self.bs_cfg)
+        self.frames = []
+
+    def update(self, x):
+        o = self.l1.update(x)
+        tr = Tracks(o[:, 4].astype(int), o[:, :4], o[:, 5], o[:, 4].astype(int), np.ones(len(o), bool), x.step, x.t)
+        self.frames.append(tr)
+        return tr
+
+    def history(self, delay=None):
+        return list(self.frames)
+
+
+@register("memory")
+class MemoryTracker(BaseTracker):
+    needs = ("embs", "warp")
+
+    def __init__(self, classifier, H=None, thr=None, botsort=None, fps=30, every=5.0, weak_filter=None, centre=False,
+                 centre_min=20, group=None, detector_boxes=False, memory_s=600.0, background=False,
+                 hide_undecided=False, id_conf_model=None, switch_after=1, settle_s=None, max_samples=None,
+                 max_tracks=None, g_max=None, **cfg):
+        super().__init__(**cfg)
+        # long live runs (2026-11-29): without these the update time grows without limit (3 s after 6 minutes)
+        self.settle_s = settle_s          # tracks ended this many seconds ago keep their decision (None: redo all)
+        self.max_samples = int(max_samples) if max_samples else None    # older samples of a very long track are thinned to stay near this many
+        self.max_tracks = int(max_tracks) if max_tracks else None      # most tracks compared at once
+        self.g_max = float(g_max) if g_max else MEM.G_MAX                # longest absence a player can return from
+        p = Path(classifier)
+        with open(p, "rb") as f:
+            z = pickle.load(f)
+        self.clf = z["clf"]
+        self.H = H if H is not None else z["H"]
+        self.thr = thr if thr is not None else z["thr"]
+        self.bs_cfg, self.fps, self.every = botsort or {}, fps, every
+        self.weak = weak_filter          # {"min_steps": 30, "min_conf": 0.5} or None
+        self.centre, self.centre_min = centre, centre_min
+        self.group_cfg = group           # {"thr": 0.5, "q": 0.95} or None
+        self.det_boxes = detector_boxes
+        self.memory_s = memory_s
+        self.background = background     # True: the periodic update runs in a thread (live use; results not exactly repeatable)
+        self._job = None
+        self.hide_undecided = hide_undecided   # True: a new track is shown only once the memory has decided who it is
+        self.switch_after = int(switch_after)  # a shown ID changes only after the new one held for this many updates
+        self.conf_model = None                 # calibrated ID confidence
+        if id_conf_model:
+            with open(id_conf_model, "rb") as f:
+                self.conf_model = pickle.load(f)["model"]
+        self.reset()
+
+    # ---------------------------------------------------------------- state
+    def reset(self):
+        if self._job is not None:
+            self._job.join()
+        self._job = None
+        self.l1 = BotSortLayer(**self.bs_cfg)
+        self.T = {}                 # track -> [(t, box, emb)]
+        self.conf = {}              # track -> [scores]
+        self.frozen = {}            # track -> identity, tracks past memory_s (no longer re-decided)
+        self.esum, self.en = None, 0
+        self.ident = {}             # track -> identity (latest update)
+        self.ready = {}
+        self.info = {}              # track -> decision details of the latest update (memory.decide)
+        self.grouped = set()        # tracks whose identity came from the grouping step
+        self.looks = {}             # track -> (own, other, tracks in identity) from the latest update
+        self.start = {}             # track -> first time seen
+        self.shown = {}             # track -> [shown identity, candidate identity, updates the candidate held]
+        self.n_refresh = 0
+        self.next_t = self.every
+        self.snaps = []             # (time of the update, mapping)
+        self.frames = []            # per frame: (step, t, raw ids, kalman boxes, detector boxes, conf)
+        self.decided = {}           # track -> identity before grouping (settled tracks keep it)
+        self.infos = {}             # settled track -> memory.Info
+        self.last_update_s = 0.0    # how long the last update took
+
+    def _weak(self, tid):
+        if not self.weak:
+            return False
+        c = self.conf.get(tid, [])
+        return len(c) < self.weak["min_steps"] and float(np.mean(c)) < self.weak["min_conf"]
+
+    def _centred(self, e):
+        if not self.centre:
+            return e
+        e = np.asarray(e, np.float64)
+        self.esum = e.copy() if self.esum is None else self.esum + e
+        self.en += 1
+        v = e - self.esum / self.en if self.en >= self.centre_min else e
+        return (v / (np.linalg.norm(v) + 1e-9)).astype(np.float32)
+
+    def _forget(self, t):
+        """the track keeps its identity but is no longer compared with or re-decided"""
+        self.frozen[t] = self.ident.get(t, t)
+        del self.T[t]
+        self.decided.pop(t, None)
+        self.infos.pop(t, None)
+
+    def _refresh(self, now, final=False):
+        """redo the memory decisions (and grouping) on everything seen so far"""
+        if self.memory_s:
+            for t, it in list(self.T.items()):
+                if it[-1][0] < now - self.memory_s:
+                    self._forget(t)
+        if self.max_tracks:             # crowds: forget the ones gone the longest (weak tracks cost nothing here)
+            strong = [t for t in self.T if not self._weak(t)]
+            for t in sorted(strong, key=lambda t: self.T[t][-1][0])[:max(len(strong) - self.max_tracks, 0)]:
+                self._forget(t)
+        if self.max_samples:
+            keep = self.max_samples // 3
+            for t, it in list(self.T.items()):
+                if len(it) > self.max_samples:          # every other sample between the first and the last ones
+                    self.T[t] = it[:keep // 2] + it[keep // 2:-keep:2] + it[-keep:]
+        Tv = {t: list(it) for t, it in self.T.items() if not self._weak(t)}
+        frozen = dict(self.frozen)
+        known = {}
+        if self.settle_s is not None and not final:
+            known = {t: (self.decided[t], self.info.get(t)) for t, it in Tv.items()
+                     if t in self.decided and now - it[-1][0] > self.settle_s}
+
+        def work():
+            import time
+            t0 = time.perf_counter()
+            info = {}
+            ident, ready = MEM.decide(Tv, self.clf, self.H, self.thr, info=info, known=known,
+                                      cache=self.infos, g_max=self.g_max) if Tv else ({}, {})
+            self.decided = dict(ident)
+            grouped = set()
+            if self.group_cfg:
+                pre = dict(ident)
+                ident = MEM.group(Tv, ident, self.group_cfg["thr"], self.group_cfg["q"])
+                grouped = {t for t in ident if ident[t] != pre.get(t, t)}
+            ident.update(frozen)
+            looks = self._looks(Tv, ident)
+            self.ident, self.ready, self.info, self.grouped, self.looks = ident, ready, info, grouped, looks
+            self.n_refresh += 1
+            self.snaps.append((now if not final else float("inf"), dict(ident)))
+            self.last_update_s = time.perf_counter() - t0
+
+        if self.background and not final:
+            import threading
+            self._job = threading.Thread(target=work, daemon=True)
+            self._job.start()
+        else:
+            if self._job is not None:
+                self._job.join()
+            work()
+
+    # ---------------------------------------------------------------- per frame
+    def update(self, x: FrameInput) -> Tracks:
+        o = self.l1.update(x)
+        d = np.asarray(x.boxes, np.float32).reshape(-1, 5)
+        embs = x.embs
+        raw, kal, conf = o[:, 4].astype(int), o[:, :4], o[:, 5]
+        detb = kal.copy()
+        order = np.argsort(raw)
+        if len(d) and len(o):
+            M = iou(kal, d[:, :4])
+            for i in order:
+                j = int(M[i].argmax())
+                emb = None
+                if M[i, j] >= 0.5:
+                    detb[i] = d[j, :4]
+                    if embs is not None and len(embs) and np.linalg.norm(embs[j]) > 0:
+                        emb = self._centred(embs[j] / np.linalg.norm(embs[j]))
+                self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), emb))
+                self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
+        else:
+            for i in order:
+                self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), None))
+                self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
+        for r in raw:
+            self.start.setdefault(int(r), x.t)
+        self.frames.append((x.step, x.t, raw, kal, detb, conf))
+        if self.every and x.t >= self.next_t - 1e-9 and (self._job is None or not self._job.is_alive()):
+            self._refresh(x.t)
+            # live, if updates ever get slow: leave at least three times their length between them
+            self.next_t = x.t + (max(self.every, 3 * self.last_update_s) if self.background else self.every)
+        show = np.array([not self._weak(int(r)) and (not self.hide_undecided or int(r) in self.ident) for r in raw], bool)
+        ids = np.array([self._display(int(r)) for r in raw], int)
+        settled = np.array([int(r) in self.ident and self.ready.get(int(r), 0) <= x.t for r in raw], bool)
+        b = detb if self.det_boxes else kal
+        q = self.id_confidence(raw, x.t)
+        held = np.array([int(I) != self.ident.get(int(r), int(r)) for I, r in zip(ids, raw)], bool)
+        q[held] = 1.0 - q[held]       # shown ID kept while the memory now prefers another: at most 1 - P(new one right)
+        return Tracks(ids[show], b[show], conf[show], raw[show], settled[show], x.step, x.t, q[show])
+
+    @staticmethod
+    def _looks(Tv, ident):
+        """per track: cosine of its last 10 looks to the rest of its identity (own), to the most alike other identity
+        (other), and how many tracks its identity has"""
+        last, total = {}, {}
+        for t, it in Tv.items():
+            E = [x[2] for x in it if x[2] is not None]
+            if E:
+                E = np.array(E, np.float64)
+                last[t] = E[-10:].mean(0)
+                total[t] = (E.sum(0), len(E))
+        by = {}
+        for t in total:
+            by.setdefault(ident.get(t, t), []).append(t)
+        sums = {I: (sum(total[t][0] for t in ts), sum(total[t][1] for t in ts)) for I, ts in by.items()}
+        out = {}
+        for t, v in last.items():
+            I = ident.get(t, t)
+            u = v / (np.linalg.norm(v) + 1e-9)
+            s_, n_ = sums[I]
+            rest = s_ - total[t][0]
+            own = float(u @ (rest / (np.linalg.norm(rest) + 1e-9))) if n_ > total[t][1] else np.nan
+            oth = [float(u @ (sv / (np.linalg.norm(sv) + 1e-9))) for J, (sv, _) in sums.items() if J != I]
+            out[t] = (own, max(oth) if oth else np.nan, float(len(by[I])))
+        return out
+
+    def _display(self, r):
+        """shown identity of track r: the latest decision, but a change is shown only after it held for switch_after
+        updates in a row (1 = show every change at once)"""
+        new = self.ident.get(r, r)
+        st = self.shown.get(r)
+        if st is None or self.switch_after <= 1:
+            self.shown[r] = [new, new, self.n_refresh]
+            return new
+        if new == st[0]:
+            st[1], st[2] = new, self.n_refresh
+            return new
+        if new != st[1]:
+            st[1], st[2] = new, self.n_refresh
+        if self.n_refresh - st[2] + 1 >= self.switch_after:
+            st[0] = new
+        return st[0]
+
+    CONF_FEATS = ["decided", "joined", "p", "second", "ncand", "nhead", "age", "grouped", "ready", "raw_conf",
+                  "look_own", "look_other", "look_margin", "id_tracks"]
+
+    def conf_features(self, raw, t):
+        """per track: the cues the ID confidence is computed from (see CONF_FEATS)"""
+        rows = []
+        for r in raw:
+            r = int(r)
+            inf = self.info.get(r)
+            dec = r in self.ident and inf is not None
+            p = inf["p"] if dec else 0.0
+            joined = bool(inf["joined"]) if dec else False
+            rows.append([float(dec), float(joined), p, inf["second"] if dec else 0.0, inf["ncand"] if dec else 0.0,
+                         inf["nhead"] if dec else 0.0, t - self.start.get(r, t), float(r in self.grouped),
+                         float(self.ready.get(r, 1e9) <= t), (p if joined else 1.0 - p) if dec else np.nan]
+                        + self._look_feats(r))
+        return np.array(rows, np.float64).reshape(-1, len(self.CONF_FEATS))
+
+    def _look_feats(self, r):
+        own, oth, n = self.looks.get(r, (np.nan, np.nan, np.nan))
+        return [own, oth, own - oth if not (np.isnan(own) or np.isnan(oth)) else np.nan, n]
+
+    def id_confidence(self, raw, t):
+        if self.conf_model is None or not len(raw):
+            return np.full(len(raw), np.nan)
+        return self.conf_model.predict_proba(self.conf_features(raw, t))[:, 1]
+
+    def finish(self):
+        """call at the end of a stream: one last update on everything (history() then has the final labels)"""
+        t = self.frames[-1][1] if self.frames else 0.0
+        self._refresh(t, final=True)
+
+    def history(self, delay=None):
+        """per-frame output relabelled as known `delay` s later (None: as known at the end; call finish() first).
+        The weak-track filter uses what is known at the end."""
+        if not self.snaps or self.snaps[-1][0] != float("inf"):
+            self.finish()
+        times = [s[0] for s in self.snaps]
+        out = []
+        for step, t, raw, kal, detb, conf in self.frames:
+            if delay is None:
+                mp = self.snaps[-1][1]
+            else:
+                k = int(np.searchsorted(times, t + delay - 1e-9))
+                mp = self.snaps[min(k, len(self.snaps) - 1)][1]
+            show = np.array([not self._weak(int(r)) for r in raw], bool)
+            ids = np.array([mp.get(int(r), int(r)) for r in raw], int)
+            b = detb if self.det_boxes else kal
+            out.append(Tracks(ids[show], b[show], conf[show], raw[show], np.ones(int(show.sum()), bool), step, t))
+        return out
+
+
+@register("groups")
+class GroupTracker(BaseTracker):
+    """BoT-SORT for frame-to-frame tracking, then identities by grouping all track pieces
+    seen so far (groups.py): a learned same-player probability for every pair of pieces never on screen together, and
+    average-linkage grouping with stable names, redone every `every` seconds. Recognition uses `looks` (a second
+    appearance model, DINOv2 fine-tuned on Studio avatars) when the pipeline provides them, else `embs`.
+    id_conf here is the mean same-player probability between the track and the rest of its group (alone: 1 - the best
+    probability to any other group); it is NOT calibrated like Starfish+'s."""
+    needs = ("embs", "warp", "looks")
+
+    def __init__(self, pair_model, thr=0.1, botsort=None, fps=30, every=1.0, weak_filter=None, centre=True,
+                 centre_min=20, detector_boxes=True, background=False, hide_undecided=True, memory_s=600.0,
+                 max_tracks=300, max_samples=900, looks_from="looks", id_conf_model=None, decision="average",
+                 attach=False, attach_at=3, twins=None, **cfg):
+        super().__init__(**cfg)
+        # twins: identical avatars seen together are marked temp and left
+        # out of the identity memory (twins.py). None/False: off; a dict (may be empty) of twins.DEFAULT overrides: on.
+        self.twin_cfg = twins if isinstance(twins, dict) else ({} if twins else None)
+        self.decision = decision          # "average" (groups.regroup) or "cc" (groups_cc)
+        # attach ("cc" decision only): between full regroupings, a
+        # new piece is decided on its own as soon as it has `attach_at` looks, against the groups of the last
+        # regrouping (cc score summed per group; joins the best group if positive, else stays hidden). The next full
+        # regrouping overrides it. Final labels are unchanged.
+        self.attach, self.attach_at = bool(attach) and decision == "cc", int(attach_at)
+        self.looks_from = looks_from      # "looks" (second model; frames without looks add none) or "embs"
+        self.conf_model = None            # calibrated ID confidence
+        if id_conf_model:
+            with open(id_conf_model, "rb") as f:
+                self.conf_model = pickle.load(f)["model"]
+        with open(pair_model, "rb") as f:
+            z = pickle.load(f)
+        self.model = z["model"]
+        self.thr = thr if thr is not None else z["thr"]
+        self.bs_cfg, self.fps, self.every = botsort or {}, fps, every
+        self.weak, self.centre, self.centre_min = weak_filter, centre, centre_min
+        self.det_boxes, self.background, self.hide_undecided = detector_boxes, background, hide_undecided
+        self.memory_s, self.max_tracks, self.max_samples = memory_s, int(max_tracks), int(max_samples)
+        self._job = None
+        self.reset()
+
+    def reset(self):
+        from . import groups as G
+        if self._job is not None:
+            self._job.join()
+        self._job = None
+        self.l1 = BotSortLayer(**self.bs_cfg)
+        self.T, self.conf, self.frozen = {}, {}, {}
+        self.esum, self.en = None, 0
+        self.names, self.qual = {}, {}
+        if self.decision == "cc":
+            from . import groups_cc
+            self.cache = groups_cc.SoftCache()
+        else:
+            self.cache = G.PairCache()
+        self.snaps, self.frames = [], []
+        self.next_t, self.last_update_s = self.every, 0.0
+        self.state = None        # attach: pieces / scene quantile / names of the last regrouping
+        self.prov = {}           # attach: provisional names of pieces decided since then
+        self.tried = {}          # attach: raw id -> look count at its attach attempt
+        from . import twins as TW
+        self.twin = TW.TwinFinder(**self.twin_cfg) if self.twin_cfg is not None else None
+        self.twin_tried = set()  # twins: new pieces already checked against the known twin looks
+
+    def _weak(self, tid):
+        if not self.weak:
+            return False
+        c = self.conf.get(tid, [])
+        return len(c) < self.weak["min_steps"] and float(np.mean(c)) < self.weak["min_conf"]
+
+    def _attach_one(self, r):
+        """attach option: the group a new piece joins (its own id if none), from the last regrouping's pieces"""
+        from . import groups as G
+        from . import groups_cc as GC
+        st = self.state
+        it = self.T.get(r)
+        if st is None or not it or not st["P"]:
+            return None
+        pc = G.Piece(r, it, self.fps)
+        if not pc.ok:
+            return None
+        if "_vec" not in st:                       # stacked arrays, built once per regrouping
+            P = st["P"]
+            S = np.zeros((len(P), G.NS, P[0].mean.shape[0]), np.float32)
+            m = np.zeros((len(P), G.NS), bool)
+            for i, p in enumerate(P):
+                S[i, :len(p.S)] = p.S
+                m[i, :len(p.S)] = True
+            st["_vec"] = dict(S=S, m=m, mean=np.array([p.mean for p in P], np.float32),
+                              s=np.array([p.s for p in P]), e=np.array([p.e for p in P]),
+                              first=np.array([p.first for p in P], np.float64),
+                              last=np.array([p.last for p in P], np.float64), n=np.array([p.n for p in P]),
+                              tid=np.array([p.tid for p in P]),
+                              name=np.array([st["names"].get(p.tid, p.tid) for p in P]))
+        V, PR = st["_vec"], GC.PRM
+        keep = V["tid"] != r
+        tov = (pc.s <= V["e"]) & (V["s"] <= pc.e) & keep
+        nov = np.zeros(len(keep), int)
+        for i in np.nonzero(tov)[0]:
+            nov[i] = len(pc.steps & st["P"][i].steps)
+        hard = nov > PR["soft"]                    # on screen together too long: never the same player
+        use = keep & ~hard
+        hard_names = set(V["name"][hard & keep].tolist())
+        if not use.any():
+            return r
+        ii = np.nonzero(use)[0]
+        # pair features as groups.base_feats + assemble, for all pieces at once (a = the piece that starts first)
+        sims = np.einsum("nkd,jd->nkj", V["S"][ii], pc.S.astype(np.float32))
+        mk = V["m"][ii][:, :, None] & np.ones((1, 1, len(pc.S)), bool)
+        top3 = np.sort(np.where(mk, sims, -np.inf).reshape(len(ii), -1), axis=1)[:, -3:].mean(1)
+        smean = np.where(mk, sims, 0).reshape(len(ii), -1).sum(1) / mk.reshape(len(ii), -1).sum(1)
+        cm = V["mean"][ii] @ pc.mean.astype(np.float32)
+        a_is_pc = pc.s <= V["s"][ii]
+        a_e = np.where(a_is_pc, pc.e, V["e"][ii])
+        b_s = np.where(a_is_pc, V["s"][ii], pc.s)
+        a_last = np.where(a_is_pc[:, None], np.asarray(pc.last, np.float64)[None], V["last"][ii])
+        b_first = np.where(a_is_pc[:, None], V["first"][ii], np.asarray(pc.first, np.float64)[None])
+        a_n = np.where(a_is_pc, pc.n, V["n"][ii])
+        b_n = np.where(a_is_pc, V["n"][ii], pc.n)
+        gap = np.maximum(b_s - a_e, 0.0)
+        h = np.maximum(a_last[:, 3] - a_last[:, 1], 1.0)
+        c0 = np.c_[(a_last[:, 0] + a_last[:, 2]) / 2, (a_last[:, 1] + a_last[:, 3]) / 2]
+        c1 = np.c_[(b_first[:, 0] + b_first[:, 2]) / 2, (b_first[:, 1] + b_first[:, 3]) / 2]
+        ldist = np.log1p(np.minimum(np.linalg.norm(c1 - c0, axis=1) / h, 50))
+        lsize = np.abs(np.log(np.maximum(b_first[:, 3] - b_first[:, 1], 1.0) / h))
+        q = st["q"]
+        F = np.c_[cm, top3, smean, np.full(len(ii), q), cm - q, top3 - q, np.log(gap + 0.03), ldist, lsize,
+                  np.log(a_n), np.log(b_n)].astype(np.float32)
+        c = np.clip(self.model.predict_proba(F)[:, 1], 1e-4, 1 - 1e-4)
+        s = np.log(c / (1 - c)) - PR["bias"] - np.where(nov[ii] > 0, PR["pen"], 0.0)
+        contrib = (pc.n / 30.0) ** PR["alpha"] * (V["n"][ii] / 30.0) ** PR["alpha"] * s
+        tot = {}
+        for nm, v in zip(V["name"][ii].tolist(), contrib):
+            tot[nm] = tot.get(nm, 0.0) + v
+        best = [(v, k) for k, v in tot.items() if k not in hard_names and v > 0]
+        return max(best)[1] if best else r
+
+    def _centred(self, e):
+        e = np.asarray(e, np.float64)
+        e = e / (np.linalg.norm(e) + 1e-9)
+        if not self.centre:
+            return e.astype(np.float32)
+        self.esum = e.copy() if self.esum is None else self.esum + e
+        self.en += 1
+        v = e - self.esum / self.en if self.en >= self.centre_min else e
+        return (v / (np.linalg.norm(v) + 1e-9)).astype(np.float32)
+
+    def _refresh(self, now, final=False):
+        from . import groups as G
+        for t, it in list(self.T.items()):
+            if self.memory_s and it[-1][0] < now - self.memory_s:
+                self.frozen[t] = self.names.get(t, t)
+                del self.T[t]
+        strong = [t for t in self.T if not self._weak(t)]
+        if len(strong) > self.max_tracks:
+            for t in sorted(strong, key=lambda t: self.T[t][-1][0])[:len(strong) - self.max_tracks]:
+                self.frozen[t] = self.names.get(t, t)
+                del self.T[t]
+            self.cache.forget(self.frozen)
+        keep = self.max_samples // 3
+        for t, it in list(self.T.items()):
+            if len(it) > self.max_samples:
+                self.T[t] = it[:keep // 2] + it[keep // 2:-keep:2] + it[-keep:]
+        Tv = {t: list(it) for t, it in self.T.items() if not self._weak(t)}
+        prev = dict(self.names)
+        from .core import TEMP_BASE
+        for t, nm in self.prov.items():             # attach: provisional names count for name stability
+            if nm < TEMP_BASE:                       # (a provisional temp name never passes to a group)
+                prev.setdefault(t, nm)
+
+        def work():
+            import time
+            from .core import TEMP_BASE
+            t0 = time.perf_counter()
+            temp = self.twin.update(Tv) & set(Tv) if self.twin is not None else set()
+            Tg = {t: it for t, it in Tv.items() if t not in temp} if temp else Tv
+            if self.decision == "cc":
+                from . import groups_cc
+                st = {} if self.attach else None
+                names, qual = groups_cc.regroup(Tg, self.model, self.thr, self.cache, prev, self.fps, keep=st)
+            else:
+                st = None
+                names, qual = G.regroup(Tg, self.model, self.thr, self.cache, prev, self.fps)
+            names.update({t: TEMP_BASE + t for t in temp})
+            names.update(self.frozen)
+            self.names, self.qual = names, qual
+            self.state = st or None
+            self.prov = {t: v for t, v in self.prov.items() if t not in names}
+            self.snaps.append((now if not final else float("inf"), dict(names)))
+            self.last_update_s = time.perf_counter() - t0
+
+        if self.background and not final:
+            import threading
+            self._job = threading.Thread(target=work, daemon=True)
+            self._job.start()
+        else:
+            if self._job is not None:
+                self._job.join()
+            work()
+
+    def update(self, x: FrameInput) -> Tracks:
+        o = self.l1.update(x)
+        d = np.asarray(x.boxes, np.float32).reshape(-1, 5)
+        looks = x.looks if self.looks_from == "looks" else x.embs
+        raw, kal, conf = o[:, 4].astype(int), o[:, :4], o[:, 5]
+        detb = kal.copy()
+        M = iou(kal, d[:, :4]) if len(d) and len(o) else np.zeros((len(o), 0))
+        for i in np.argsort(raw):
+            look = None
+            if M.shape[1]:
+                j = int(M[i].argmax())
+                if M[i, j] >= 0.5:
+                    detb[i] = d[j, :4]
+                    if looks is not None and len(looks) > j and np.linalg.norm(looks[j]) > 0:
+                        look = self._centred(looks[j])
+            self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), look))
+            self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
+        self.frames.append((x.step, x.t, raw, kal, detb, conf))
+        if self.every and x.t >= self.next_t - 1e-9 and (self._job is None or not self._job.is_alive()):
+            self._refresh(x.t)
+            self.next_t = x.t + (max(self.every, 3 * self.last_update_s) if self.background else self.every)
+        names = self.names
+        if self.twin is not None and self.twin.protos:      # a new piece with a known twin look: temp at once
+            from .core import TEMP_BASE
+            for r in raw:
+                r = int(r)
+                if r in names or r in self.twin_tried or self._weak(r):
+                    continue
+                if sum(1 for e in self.T[r] if e[2] is not None) >= self.twin.prm["member_min_looks"]:
+                    self.twin_tried.add(r)
+                    if self.twin.matches(self.T[r]):
+                        self.prov[r] = TEMP_BASE + r
+        if self.attach:
+            for r in raw:
+                r = int(r)
+                if r in names or r in self.prov or self._weak(r) or self.tried.get(r, 0) >= self.attach_at:
+                    continue
+                nl = sum(1 for e in self.T[r] if e[2] is not None)
+                if nl >= self.attach_at:
+                    self.tried[r] = self.attach_at
+                    nm = self._attach_one(r)
+                    if nm is not None:
+                        self.prov[r] = nm
+            if self.prov:
+                names = dict(names)
+                for r, nm in self.prov.items():
+                    if r not in names and nm != r:
+                        names[r] = nm
+        show = np.array([not self._weak(int(r)) and (not self.hide_undecided or int(r) in names) for r in raw], bool)
+        ids = np.array([names.get(int(r), int(r)) for r in raw], int)
+        if self.conf_model is not None and len(raw):
+            q = self.conf_model.predict_proba(self.conf_features(raw, x.t))[:, 1]
+        else:
+            q = np.array([self._conf_of(int(r)) for r in raw], np.float64)
+        if self.twin is not None and len(ids):
+            from .core import TEMP_BASE
+            q[ids >= TEMP_BASE] = np.nan                    # temp: no remembered identity to be right or wrong about
+        b = detb if self.det_boxes else kal
+        return Tracks(ids[show], b[show], conf[show], raw[show], np.array([int(r) in names for r in raw], bool)[show],
+                      x.step, x.t, q[show])
+
+    CONF_FEATS = ["inside", "other", "alone", "group_pieces", "age", "piece_s", "raw_conf", "grouped"]
+
+    def conf_features(self, raw, t):
+        size = {}
+        for v in self.names.values():
+            size[v] = size.get(v, 0) + 1
+        rows = []
+        for r in raw:
+            r = int(r)
+            inside, other = self.qual.get(r, (np.nan, np.nan))
+            it = self.T.get(r, [])
+            c = self.conf.get(r, [])
+            rows.append([inside, other, float(np.isnan(inside)), float(size.get(self.names.get(r, r), 0)),
+                         t - it[0][0] if it else 0.0, it[-1][0] - it[0][0] if it else 0.0,
+                         float(np.mean(c)) if c else 0.0, float(r in self.names)])
+        return np.array(rows, np.float64).reshape(-1, len(self.CONF_FEATS))
+
+    def _conf_of(self, r):
+        inside, other = self.qual.get(r, (np.nan, np.nan))
+        if np.isnan(other):
+            return np.nan
+        return float(inside) if not np.isnan(inside) else float(1.0 - other)
+
+    def finish(self):
+        t = self.frames[-1][1] if self.frames else 0.0
+        self._refresh(t, final=True)
+
+    def history(self, delay=None):
+        if not self.snaps or self.snaps[-1][0] != float("inf"):
+            self.finish()
+        times = [s[0] for s in self.snaps]
+        out = []
+        for step, t, raw, kal, detb, conf in self.frames:
+            mp = self.snaps[-1][1] if delay is None else \
+                self.snaps[min(int(np.searchsorted(times, t + delay - 1e-9)), len(self.snaps) - 1)][1]
+            show = np.array([not self._weak(int(r)) for r in raw], bool)
+            ids = np.array([mp.get(int(r), int(r)) for r in raw], int)
+            b = detb if self.det_boxes else kal
+            out.append(Tracks(ids[show], b[show], conf[show], raw[show], np.ones(int(show.sum()), bool), step, t))
+        return out

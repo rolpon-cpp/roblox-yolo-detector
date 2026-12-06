@@ -4,3 +4,12 @@ pygame-ce
 psutil
 pywin32; sys_platform == "win32"
 windows-capture; sys_platform == "win32"
+
+# Tracking (rblx_track)
+scikit-learn>=1.9  # the tracker's same-player model was saved with scikit-learn 1.9
+scipy
+transformers>=4.45
+onnx
+onnx2torch
+mss
+dxcam; sys_platform == "win32"

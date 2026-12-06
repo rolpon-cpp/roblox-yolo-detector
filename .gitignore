@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# TensorRT engines are built for the GPU in use on first run
+models/tracking/engines/
+*.engine
+*.fp16.onnx

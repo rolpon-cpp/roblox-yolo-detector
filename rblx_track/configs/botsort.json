@@ -1,0 +1,10 @@
+{
+  "class": "botsort",
+  "description": "BoT-SORT with the s1 appearance model alone: frame-to-frame tracking, no identity memory (baseline).",
+  "botsort": {
+    "proximity": 0.05,
+    "appearance": 0.9,
+    "buffer": 30
+  },
+  "fps": 30
+}

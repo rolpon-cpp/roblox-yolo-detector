@@ -1,0 +1,34 @@
+{
+  "class": "groups",
+  "description": "Starfish+: BoT-SORT with the s1 appearance model follows characters from frame to frame; identities come from grouping all track pieces seen so far with a learned same-player probability and DINOv2 recognition looks (correlation clustering, redone every 0.25 s; a new piece joins a group as soon as it has 3 looks). Avatars that look identical while on screen together get temporary IDs. PyTorch parts; starfish_plus_fast is the same tracker with TensorRT parts.",
+  "pair_model": "models/tracking/rblx-pairs.pkl",
+  "thr": 0.1,
+  "botsort": {
+    "proximity": 0.05,
+    "appearance": 0.9,
+    "buffer": 30
+  },
+  "fps": 30,
+  "every": 0.25,
+  "background": true,
+  "weak_filter": {
+    "min_steps": 30,
+    "min_conf": 0.5
+  },
+  "centre": true,
+  "detector_boxes": true,
+  "hide_undecided": true,
+  "id_conf_model": "models/tracking/rblx-idconf.pkl",
+  "memory_s": 600.0,
+  "max_tracks": 300,
+  "max_samples": 900,
+  "pipeline": {
+    "look_encoder": {
+      "checkpoint": "models/tracking/rblx-looks.pt"
+    }
+  },
+  "decision": "cc",
+  "attach": true,
+  "attach_at": 3,
+  "twins": {}
+}
