@@ -1,15 +1,17 @@
-ultralytics
-numpy
-pygame-ce
-psutil
-pywin32; sys_platform == "win32"
-windows-capture; sys_platform == "win32"
+# Versions the code was tested with (2026-12). Ultralytics and scikit-learn are pinned exactly: the tracker uses
+# Ultralytics' BoT-SORT internals, and the tracker's .pkl models only load reliably with the scikit-learn that saved them.
+ultralytics==8.4.213
+numpy>=2.4,<3
+pygame-ce>=2.5.8
+psutil>=7.2
+pywin32>=312; sys_platform == "win32"
+windows-capture>=2.0.1; sys_platform == "win32"
 
 # Tracking (rblx_track)
-scikit-learn>=1.9  # the tracker's same-player model was saved with scikit-learn 1.9
-scipy
+scikit-learn==1.9.1
+scipy>=1.18
 transformers>=4.45
-onnx
-onnx2torch
-mss
-dxcam; sys_platform == "win32"
+onnx>=1.23
+onnx2torch==1.5.15  # rblx_track patches its converter registry
+mss>=10.2
+dxcam>=0.3; sys_platform == "win32"

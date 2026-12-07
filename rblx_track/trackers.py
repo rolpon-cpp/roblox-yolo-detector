@@ -87,6 +87,20 @@ class BotSortTracker(BaseTracker):
         return list(self.frames)
 
 
+def _thin(it, max_samples):
+    """a very long track's samples cut to about max_samples: the first and last ones are kept, in between only samples
+    whose time step (at 30 per second) is a multiple of a power of two. The steps are the same for every track, so two
+    tracks on screen together keep shared steps (the "never the same player" rule needs them)."""
+    keep = max_samples // 3
+    head, mid, tail = it[:keep // 2], it[keep // 2:-keep], it[-keep:]
+    s = 2
+    while True:
+        m = [e for e in mid if int(round(e[0] * 30)) % s == 0]
+        if len(head) + len(m) + len(tail) <= max_samples or s >= 4096:
+            return head + m + tail
+        s *= 2
+
+
 @register("memory")
 class MemoryTracker(BaseTracker):
     needs = ("embs", "warp")
@@ -181,10 +195,9 @@ class MemoryTracker(BaseTracker):
             for t in sorted(strong, key=lambda t: self.T[t][-1][0])[:max(len(strong) - self.max_tracks, 0)]:
                 self._forget(t)
         if self.max_samples:
-            keep = self.max_samples // 3
             for t, it in list(self.T.items()):
-                if len(it) > self.max_samples:          # every other sample between the first and the last ones
-                    self.T[t] = it[:keep // 2] + it[keep // 2:-keep:2] + it[-keep:]
+                if len(it) > self.max_samples:
+                    self.T[t] = _thin(it, self.max_samples)
         Tv = {t: list(it) for t, it in self.T.items() if not self._weak(t)}
         frozen = dict(self.frozen)
         known = {}
@@ -226,23 +239,16 @@ class MemoryTracker(BaseTracker):
         d = np.asarray(x.boxes, np.float32).reshape(-1, 5)
         embs = x.embs
         raw, kal, conf = o[:, 4].astype(int), o[:, :4], o[:, 5]
+        di = o[:, 7].astype(int)        # the detection BoT-SORT matched to each track (index into x.boxes)
         detb = kal.copy()
-        order = np.argsort(raw)
-        if len(d) and len(o):
-            M = iou(kal, d[:, :4])
-            for i in order:
-                j = int(M[i].argmax())
-                emb = None
-                if M[i, j] >= 0.5:
-                    detb[i] = d[j, :4]
-                    if embs is not None and len(embs) and np.linalg.norm(embs[j]) > 0:
-                        emb = self._centred(embs[j] / np.linalg.norm(embs[j]))
-                self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), emb))
-                self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
-        else:
-            for i in order:
-                self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), None))
-                self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
+        for i in np.argsort(raw):
+            j, emb = di[i], None
+            if 0 <= j < len(d):
+                detb[i] = d[j, :4]
+                if embs is not None and len(embs) > j and np.linalg.norm(embs[j]) > 0:
+                    emb = self._centred(embs[j] / np.linalg.norm(embs[j]))
+            self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), emb))
+            self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
         for r in raw:
             self.start.setdefault(int(r), x.t)
         self.frames.append((x.step, x.t, raw, kal, detb, conf))
@@ -360,15 +366,21 @@ class GroupTracker(BaseTracker):
     seen so far (groups.py): a learned same-player probability for every pair of pieces never on screen together, and
     average-linkage grouping with stable names, redone every `every` seconds. Recognition uses `looks` (a second
     appearance model, DINOv2 fine-tuned on Studio avatars) when the pipeline provides them, else `embs`.
-    id_conf here is the mean same-player probability between the track and the rest of its group (alone: 1 - the best
-    probability to any other group); it is NOT calibrated like Starfish+'s."""
+    id_conf without id_conf_model is the mean same-player probability between the track and the rest of its group
+    (alone: 1 - the best probability to any other group), not calibrated; with id_conf_model (as in the starfish_plus
+    configs) a calibrated probability that the shown ID is right. With decision "cc", thr is not used (groups_cc.PRM
+    "bias" plays its role). background=True (live use) regroups in a thread, so live labels depend on machine speed (the
+    final labels of history() only slightly, through name carry-over)."""
     needs = ("embs", "warp", "looks")
 
     def __init__(self, pair_model, thr=0.1, botsort=None, fps=30, every=1.0, weak_filter=None, centre=True,
                  centre_min=20, detector_boxes=True, background=False, hide_undecided=True, memory_s=600.0,
                  max_tracks=300, max_samples=900, looks_from="looks", id_conf_model=None, decision="average",
-                 attach=False, attach_at=3, twins=None, **cfg):
+                 attach=False, attach_at=3, twins=None, history_s=None, **cfg):
         super().__init__(**cfg)
+        # history_s: keep per-frame output and label snapshots only this many seconds back (live use without a final
+        # relabelling; memory stays flat). None: keep everything (history() then covers the whole run).
+        self.history_s = history_s
         # twins: identical avatars seen together are marked temp and left
         # out of the identity memory (twins.py). None/False: off; a dict (may be empty) of twins.DEFAULT overrides: on.
         self.twin_cfg = twins if isinstance(twins, dict) else ({} if twins else None)
@@ -411,7 +423,10 @@ class GroupTracker(BaseTracker):
         self.snaps, self.frames = [], []
         self.next_t, self.last_update_s = self.every, 0.0
         self.state = None        # attach: pieces / scene quantile / names of the last regrouping
-        self.prov = {}           # attach: provisional names of pieces decided since then
+        self.prov = {}           # attach: provisional names of pieces decided since then (guarded by _lock)
+        import threading
+        self._lock = threading.Lock()
+        self._error = None       # an exception of the background regrouping, raised on the next update
         self.tried = {}          # attach: raw id -> look count at its attach attempt
         from . import twins as TW
         self.twin = TW.TwinFinder(**self.twin_cfg) if self.twin_cfg is not None else None
@@ -502,28 +517,37 @@ class GroupTracker(BaseTracker):
 
     def _refresh(self, now, final=False):
         from . import groups as G
+        gone = []
         for t, it in list(self.T.items()):
             if self.memory_s and it[-1][0] < now - self.memory_s:
-                self.frozen[t] = self.names.get(t, t)
-                del self.T[t]
-        strong = [t for t in self.T if not self._weak(t)]
+                gone.append(t)
+        strong = [t for t in self.T if not self._weak(t) and t not in gone]
         if len(strong) > self.max_tracks:
-            for t in sorted(strong, key=lambda t: self.T[t][-1][0])[:len(strong) - self.max_tracks]:
-                self.frozen[t] = self.names.get(t, t)
-                del self.T[t]
-            self.cache.forget(self.frozen)
-        keep = self.max_samples // 3
+            gone += sorted(strong, key=lambda t: self.T[t][-1][0])[:len(strong) - self.max_tracks]
+        for t in gone:
+            self.frozen[t] = self.names.get(t, t)
+            del self.T[t]
+        if gone:
+            self.cache.forget(gone)
         for t, it in list(self.T.items()):
             if len(it) > self.max_samples:
-                self.T[t] = it[:keep // 2] + it[keep // 2:-keep:2] + it[-keep:]
+                self.T[t] = _thin(it, self.max_samples)
         Tv = {t: list(it) for t, it in self.T.items() if not self._weak(t)}
         prev = dict(self.names)
         from .core import TEMP_BASE
-        for t, nm in self.prov.items():             # attach: provisional names count for name stability
+        with self._lock:
+            prov = dict(self.prov)
+        for t, nm in prov.items():                  # attach: provisional names count for name stability
             if nm < TEMP_BASE:                       # (a provisional temp name never passes to a group)
                 prev.setdefault(t, nm)
 
         def work():
+            try:
+                _work()
+            except BaseException as e:            # noqa: BLE001  (shown on the main thread, not lost in the thread)
+                self._error = e
+
+        def _work():
             import time
             from .core import TEMP_BASE
             t0 = time.perf_counter()
@@ -540,8 +564,10 @@ class GroupTracker(BaseTracker):
             names.update(self.frozen)
             self.names, self.qual = names, qual
             self.state = st or None
-            self.prov = {t: v for t, v in self.prov.items() if t not in names}
-            self.snaps.append((now if not final else float("inf"), dict(names)))
+            with self._lock:
+                self.prov = {t: v for t, v in self.prov.items() if t not in names}
+            with self._lock:
+                self.snaps.append((now if not final else float("inf"), dict(names)))
             self.last_update_s = time.perf_counter() - t0
 
         if self.background and not final:
@@ -554,23 +580,30 @@ class GroupTracker(BaseTracker):
             work()
 
     def update(self, x: FrameInput) -> Tracks:
+        if self._error is not None:
+            err, self._error = self._error, None
+            raise RuntimeError("the background regrouping failed") from err
         o = self.l1.update(x)
         d = np.asarray(x.boxes, np.float32).reshape(-1, 5)
         looks = x.looks if self.looks_from == "looks" else x.embs
         raw, kal, conf = o[:, 4].astype(int), o[:, :4], o[:, 5]
-        detb = kal.copy()
-        M = iou(kal, d[:, :4]) if len(d) and len(o) else np.zeros((len(o), 0))
+        di = o[:, 7].astype(int)        # the detection BoT-SORT matched to each track (index into x.boxes); the
+        detb = kal.copy()               # best-overlap match used before could give two overlapping tracks one sample
         for i in np.argsort(raw):
-            look = None
-            if M.shape[1]:
-                j = int(M[i].argmax())
-                if M[i, j] >= 0.5:
-                    detb[i] = d[j, :4]
-                    if looks is not None and len(looks) > j and np.linalg.norm(looks[j]) > 0:
-                        look = self._centred(looks[j])
+            look, j = None, di[i]
+            if 0 <= j < len(d):
+                detb[i] = d[j, :4]
+                if looks is not None and len(looks) > j and np.linalg.norm(looks[j]) > 0:
+                    look = self._centred(looks[j])
             self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), look))
             self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
         self.frames.append((x.step, x.t, raw, kal, detb, conf))
+        if self.history_s and self.frames[0][1] < x.t - self.history_s - 10.0:     # trimmed every 10 s
+            cut = x.t - self.history_s
+            self.frames = [f for f in self.frames if f[1] >= cut]
+            with self._lock:
+                old = [sn for sn in self.snaps if sn[0] < cut]
+                self.snaps = old[-1:] + [sn for sn in self.snaps if sn[0] >= cut]
         if self.every and x.t >= self.next_t - 1e-9 and (self._job is None or not self._job.is_alive()):
             self._refresh(x.t)
             self.next_t = x.t + (max(self.every, 3 * self.last_update_s) if self.background else self.every)
@@ -584,21 +617,27 @@ class GroupTracker(BaseTracker):
                 if sum(1 for e in self.T[r] if e[2] is not None) >= self.twin.prm["member_min_looks"]:
                     self.twin_tried.add(r)
                     if self.twin.matches(self.T[r]):
-                        self.prov[r] = TEMP_BASE + r
+                        with self._lock:
+                            self.prov[r] = TEMP_BASE + r
         if self.attach:
+            with self._lock:
+                prov = dict(self.prov)
             for r in raw:
                 r = int(r)
-                if r in names or r in self.prov or self._weak(r) or self.tried.get(r, 0) >= self.attach_at:
+                if r in names or r in prov or self._weak(r) or self.tried.get(r, 0) >= self.attach_at:
                     continue
                 nl = sum(1 for e in self.T[r] if e[2] is not None)
                 if nl >= self.attach_at:
                     self.tried[r] = self.attach_at
                     nm = self._attach_one(r)
                     if nm is not None:
-                        self.prov[r] = nm
-            if self.prov:
+                        with self._lock:
+                            self.prov[r] = nm
+            with self._lock:
+                prov = dict(self.prov)
+            if prov:
                 names = dict(names)
-                for r, nm in self.prov.items():
+                for r, nm in prov.items():
                     if r not in names and nm != r:
                         names[r] = nm
         show = np.array([not self._weak(int(r)) and (not self.hide_undecided or int(r) in names) for r in raw], bool)

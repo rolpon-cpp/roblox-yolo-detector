@@ -62,12 +62,14 @@ def screen_frames(monitor, capture="dxcam"):
 
 
 class Writer:
-    """drawing and video writing in a thread, so they do not slow the tracker"""
+    """drawing and video writing in a thread, so they do not slow the tracker. Frames given a time t (screen capture)
+    are repeated or skipped so the video plays at real speed whatever rate the tracker reached."""
 
     def __init__(self, path, fps, scale):
         import queue
         import threading
         self.q, self.path, self.fps, self.scale, self.w = queue.Queue(maxsize=64), path, fps, scale, None
+        self.written = 0
         self.t = threading.Thread(target=self.run, daemon=True)
         self.t.start()
 
@@ -76,18 +78,23 @@ class Writer:
             item = self.q.get()
             if item is None:
                 break
-            img, tracks = item
+            img, tracks, t = item
+            copies = 1 if t is None else int(t * self.fps) + 1 - self.written
+            if copies <= 0:
+                continue
             vis = draw(img, tracks)
             if self.scale != 1.0:
                 vis = cv2.resize(vis, (int(vis.shape[1] * self.scale), int(vis.shape[0] * self.scale)))
             if self.w is None:
                 self.w = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (vis.shape[1], vis.shape[0]))
-            self.w.write(vis)
+            for _ in range(copies):
+                self.w.write(vis)
+            self.written += copies
         if self.w is not None:
             self.w.release()
 
-    def put(self, img, tracks):
-        self.q.put((img, tracks))
+    def put(self, img, tracks, t=None):
+        self.q.put((img, tracks, t))
 
     def close(self):
         self.q.put(None)
@@ -107,10 +114,14 @@ def main():
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--delay", type=float, default=5.0, help="label delay for the .final.jsonl")
     ap.add_argument("--out-scale", type=float, default=1.0, help="size of the drawn video (0.5 = half)")
-    ap.add_argument("--write-fps", type=float, default=None, help="frame rate of the drawn video (screen: the measured rate)")
+    ap.add_argument("--write-fps", type=float, default=None,
+                    help="frame rate of the drawn video (default 30; screen frames are repeated or skipped to match "
+                         "real time, so it plays at real speed)")
     a = ap.parse_args()
 
     pipe = TrackerPipeline(a.tracker)
+    if a.source == "screen" and not a.out and hasattr(pipe.tracker, "history_s"):
+        pipe.tracker.history_s = 60.0        # nothing is relabelled at the end: keep memory flat in long sessions
     writer = Writer(a.out, a.write_fps or pipe.fps, a.out_scale) if a.out else None
     live_rows, t0 = [], time.time()
     if a.source == "screen":
@@ -121,15 +132,15 @@ def main():
                 if a.max_fps and now < k / a.max_fps:          # the trackers were tuned at 30 frames per second
                     continue
                 k = int(now * a.max_fps) + 1 if a.max_fps else k + 1
-                yield pipe(img, t=now), img      # real time: frames the tracker cannot keep up with are skipped
+                yield pipe(img, t=now), img, now  # real time: frames the tracker cannot keep up with are skipped
         src = screen_src()
     else:
-        src = pipe.run_video(a.source, a.start, a.end)
+        src = ((tr, im, None) for tr, im in pipe.run_video(a.source, a.start, a.end))
     try:
-        for n, (tracks, img) in enumerate(src):
+        for n, (tracks, img, t_real) in enumerate(src):
             live_rows.append(tracks.to_row())
             if writer is not None:
-                writer.put(img, tracks)
+                writer.put(img, tracks, t_real)
             if a.show:
                 vis = draw(img, tracks)
                 cv2.imshow("rblx_track", cv2.resize(vis, (vis.shape[1] * 2 // 3, vis.shape[0] * 2 // 3)))

@@ -101,14 +101,15 @@ class TrackerPipeline:
         return out
 
     def run_video(self, path, start_s=0.0, end_s=None, video_fps=None):
-        """yields (Tracks, image) for a video file; frames are taken at the tracker rate (every round(video fps / fps)th)"""
+        """yields (Tracks, image) for a video file; frames are taken at about the tracker rate (every round(video fps /
+        fps)th) and stamped with their real time in the video (seconds since start_s)"""
         cap = cv2.VideoCapture(str(path))
         if not cap.isOpened():
             raise FileNotFoundError(f"cannot open video: {path}")
         vfps = video_fps or cap.get(cv2.CAP_PROP_FPS) or 30.0
         every = max(1, round(vfps / self.fps))
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_s * vfps))
-        n = int(start_s * vfps)
+        n = n0 = int(start_s * vfps)
         last = int(end_s * vfps) if end_s else None
         try:
             while last is None or n < last:
@@ -120,7 +121,7 @@ class TrackerPipeline:
                 ok, img = cap.retrieve()
                 if not ok:
                     break
-                yield self(img), img
+                yield self(img, t=(n - 1 - n0) / vfps), img
         finally:
             cap.release()
         if hasattr(self.tracker, "finish"):

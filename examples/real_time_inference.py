@@ -110,7 +110,9 @@ def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
 
 @capture.event
 def on_closed():
+    global running
     print("Capture session closed")
+    running = False                          # Roblox closed: stop the overlay too
 
 control = capture.start_free_threaded()
 
@@ -151,6 +153,8 @@ def detect(image, _s={}):    # image: HxWx3 BGR or HxWx4 BGRA uint8, 16:9 -> (N,
         _s["x"], _s["o"] = (torch.zeros(tuple(eng.get_tensor_shape(n)), device="cuda") for n in ("images", "output0"))
         _s["ctx"].set_tensor_address("images", _s["x"].data_ptr())
         _s["ctx"].set_tensor_address("output0", _s["o"].data_ptr())
+        if _s["o"].dim() != 3 or _s["o"].shape[1] != 5:   # one class, end2end=False export (NMS is done below)
+            raise ValueError(f"engine output is {tuple(_s['o'].shape)}; expected (1, 5, anchors)")
         _s["trk"] = BYTETracker(SimpleNamespace(track_high_thresh=CONF, track_low_thresh=0.1, new_track_thresh=CONF,
                                                 track_buffer=60, match_thresh=0.8, fuse_score=True))
 
@@ -168,8 +172,12 @@ def detect(image, _s={}):    # image: HxWx3 BGR or HxWx4 BGRA uint8, 16:9 -> (N,
     return t[:, :6].astype(np.float32) if len(t) else np.zeros((0, 6), np.float32)
 
 
+SHOW_CONF = 0.7      # a new track appears only after one detection this confident
+
+
 def yolo_track():
     global rects, running
+    best = {}           # track id -> highest detection score so far
     last_print, n = time.time(), 0
     min_gap = 1.0 / MAX_VISION_FPS
     while running:
@@ -178,7 +186,13 @@ def yolo_track():
         new_frame.clear()
         t0 = time.time()
         results = detect(latest_frame)
-        rects = [(x1, y1, x2, y2) for x1, y1, x2, y2, tid, conf in results if conf >= 0.7]   # empty list clears old boxes
+        # a track is drawn once it has reached SHOW_CONF; after that ByteTrack's low-score matches keep it on screen
+        for *_, tid, conf in results:
+            best[int(tid)] = max(best.get(int(tid), 0.0), float(conf))
+        rects = [(x1, y1, x2, y2) for x1, y1, x2, y2, tid, conf in results if best[int(tid)] >= SHOW_CONF]
+        if len(best) > 5000:                 # forget tracks that are gone
+            live = {int(r[4]) for r in results}
+            best = {k: v for k, v in best.items() if k in live}
         n += 1
         if time.time() - last_print > 2:
             print(f"Vision FPS: {n / (time.time() - last_print):.0f}")
@@ -201,6 +215,8 @@ try:
 
         if time.time() - last_geo > 0.25:    # window geometry rarely changes; no need to query it every frame
             last_geo = time.time()
+            if not win32gui.IsWindow(hwnd):  # Roblox closed
+                break
             program_window, client, fullscreen = get_program_geometry(hwnd)
             if pos != (program_window["x"], program_window["y"]):
                 pos = (program_window["x"], program_window["y"])

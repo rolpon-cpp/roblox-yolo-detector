@@ -73,6 +73,9 @@ class GpuYoloDetector:
         self.o = torch.empty(tuple(self.engine.get_tensor_shape("output0")), device=device)
         self.ctx.set_tensor_address("images", self.x.data_ptr())
         self.ctx.set_tensor_address("output0", self.o.data_ptr())
+        if self.o.dim() != 3 or self.o.shape[1] != 5:
+            raise ValueError(f"engine output is {tuple(self.o.shape)}; expected (1, 5, anchors) from a one-class YOLO "
+                             "exported with end2end=False (NMS is done here)")
         self.conf, self.iou, self.max_det, self.device = conf, iou, max_det, device
         self.shared = (None, None)       # (the image object, its GPU tensor 1x3xHxW RGB 0..1)
 
