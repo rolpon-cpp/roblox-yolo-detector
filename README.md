@@ -115,7 +115,7 @@ results[0].show()  # display the image with its boxes
 
 See [Predict mode](https://docs.ultralytics.com/modes/predict/) for videos, folders and streams.
 
-### Giraffe (RF-DETR)
+<details><summary>Giraffe (RF-DETR)</summary>
 
 ```python
 from PIL import Image
@@ -130,7 +130,9 @@ for box, conf in zip(detections.xyxy, detections.confidence):
 
 `predict` returns [supervision](https://supervision.roboflow.com/) `Detections`. Pass a path that includes a folder, as above, or an absolute path: a bare file name is looked up in RF-DETR's download cache instead.
 
-### Eagle (maximum accuracy)
+</details>
+
+<details><summary>Eagle (maximum accuracy)</summary>
 
 ```python
 from eagle import Eagle
@@ -169,7 +171,9 @@ python examples/eagle_predict.py --source screenshots/ --out eagle_out --fast
 
 Every setting (what `fast`, `fastest`, `full` and video mode each do), class, argument and config option is described in the [Eagle API](docs/EAGLE_API.md).
 
-### Tracking (Starfish+)
+</details>
+
+<details><summary>Tracking (Starfish+)</summary>
 
 ```python
 import cv2
@@ -196,7 +200,9 @@ python examples/track_video.py --source screen --tracker starfish_plus_fast --sh
 
 The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `models/tracking/engines/`, and the first run of `starfish_plus_eagle_orca` builds Eagle's engines in `models/eagle/engines/`; each takes a few minutes once. Video files default to `starfish_plus`, the screen to `starfish_plus_fast`. See [Tracking](#-tracking) for how it works and how well. Every mode (what `starfish_plus`, `starfish_plus_fast` and the Eagle modes each do), class and option is described in the [Tracker API](docs/TRACKER_API.md).
 
-### Export
+</details>
+
+<details><summary>Export</summary>
 
 Export the YOLO models to [ONNX](https://docs.ultralytics.com/integrations/onnx/) or [TensorRT](https://docs.ultralytics.com/integrations/tensorrt/) with [Export mode](https://docs.ultralytics.com/modes/export/). Use a fixed 16:9 input that matches the model, so a 16:9 frame fills it without padding:
 
@@ -216,7 +222,9 @@ model.export(format="engine", quantize="fp16", dynamic=False, batch=1, imgsz=[86
 
 TensorRT engines must be built on the GPU that will run them. Giraffe exports with RF-DETR's own `model.export()`; see the [RF-DETR documentation](https://rfdetr.roboflow.com/).
 
-### Real-time overlay (TensorRT only)
+</details>
+
+<details><summary>Real-time overlay (TensorRT only)</summary>
 
 [`examples/real_time_inference.py`](examples/real_time_inference.py) draws live boxes over the Roblox window. It captures the game window with [windows-capture](https://pypi.org/project/windows-capture/), runs a TensorRT engine with resizing and [non-maximum suppression](https://docs.pytorch.org/vision/stable/generated/torchvision.ops.nms.html) on the GPU, follows characters with [ByteTrack](https://arxiv.org/abs/2110.06864), and draws the boxes on a transparent, click-through [pygame-ce](https://pyga.me/) window.
 
@@ -236,6 +244,8 @@ TensorRT engines must be built on the GPU that will run them. Giraffe exports wi
    ```
 
 3. Stop it with Ctrl+C in the console. To use Rabbit or Orca, export it with its `imgsz` from the table above and change `ENGINE` at the top of the script.
+
+</details>
 
 </details>
 
@@ -282,7 +292,7 @@ See the [Detection Docs](https://docs.ultralytics.com/tasks/detect/) for usage e
 
 </details>
 
-<details open><summary id="eagle-details">Eagle (maximum accuracy, offline)</summary>
+<details><summary id="eagle-details">Eagle (maximum accuracy, offline)</summary>
 
 Eagle is not one network. It runs five models (four RF-DETR models and one YOLO26s, in [`models/eagle/`](models/eagle) and [`models/`](models)) on many versions of each frame: the whole frame at several sizes, the mirrored frame, and grids of zoomed-in tiles, 59 model passes in all. Then it:
 
@@ -341,7 +351,7 @@ Of the single models, Orca finds small and mid-size characters best, and Giraffe
 
 </details>
 
-<details open><summary>The five models on one frame</summary>
+<details><summary>The five models on one frame</summary>
 
 <img width="100%" src="assets/compare.jpg" alt="Cheetah, Rabbit, Orca, Giraffe and Eagle on the same test frame with far-away characters">
 
@@ -378,7 +388,7 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
   <img width="100%" src="assets/tracking.png" alt="IDF1 of BoT-SORT with the Roblox appearance model and of Starfish+ with live and final labels on two sets of held-out recordings">
 </picture>
 
-### How it works
+<details><summary>How it works</summary>
 
 1. **Detect:** Orca finds the characters in each frame.
 2. **Follow:** [BoT-SORT](https://github.com/NirAharon/BoT-SORT) links the boxes from frame to frame. It uses the camera's motion and an appearance model fine-tuned on hundreds of avatars rendered in Roblox Studio. The result is short track pieces that end whenever a character is hidden or leaves the view.
@@ -386,10 +396,14 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 4. **Group:** every 0.25 s, all pieces seen so far are grouped into players with correlation clustering, which can also undo an earlier mistake. A new piece joins a player as soon as it has three looks.
 5. **Twins:** characters that look identical while on screen together (for example a round where everyone wears the default avatar) cannot be told apart by looks. They get temporary IDs instead of wrong ones.
 
-### Live and final labels
+</details>
+
+<details><summary>Live and final labels</summary>
 
 - **Live labels** are what the tracker shows at each moment. A new character is shown with "?" for a fraction of a second until it is placed, and an ID can still change when the next grouping learns more.
 - **Final labels** are the same frames relabelled with everything learned later: `pipe.tracker.history(None)` for the whole run, or `history(delay=5.0)` for labels as known 5 s after each frame.
+
+</details>
 
 ### Scores
 
@@ -404,7 +418,7 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 - The table uses Orca boxes. `starfish_plus_eagle_orca` adds Eagle's confident boxes (0.5+) where Orca has none, which finds characters Orca misses, but tracks about as well: run end to end from the videos, its mean per-clip final IDF1 over both sets is 83.4 against 82.7 with Orca alone (live labels 80.3 against 79.7), within noise, at about a quarter of the speed. Eagle's boxes alone (`starfish_plus_eagle`) tracked worse (76.1): its extra weak boxes split players into more pieces than the grouping step was trained on.
 - How hard a clip is varies a lot. On single clips run from this repository, a calm clip with 10 players scores 86, while a crowded 14-player fight scores 54.
 
-### Speed
+<details><summary>Speed</summary>
 
 | Setup | What runs | 1280x720 video | 2560x1440 video |
 |---|---|---|---|
@@ -414,7 +428,9 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 
 Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. `starfish_plus_fast` and `starfish_plus` give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
 
-### Files
+</details>
+
+<details><summary>Files</summary>
 
 | Path | Contents |
 |---|---|
@@ -425,9 +441,11 @@ Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video incl
 
 Each track carries `id_conf`, the estimated chance that its shown ID is right. Any part can be swapped: `TrackerPipeline(detector=..., encoder=..., camera=...)` accepts any callable with the same inputs and outputs, and `rblx_track.components.EagleDetector()` (Eagle alone) or `YoloPlusEagle()` (what `starfish_plus_eagle_orca` uses) put Eagle in as the detector for offline runs.
 
+</details>
+
 ## 📚 Training
 
-### Training pipeline
+<details><summary>Training pipeline</summary>
 
 1. **Collect.** Gameplay frames come from public videos and screenshots. They are screened automatically for non-gameplay and inappropriate content, then reviewed by eye before use. Synthetic frames are rendered in Roblox Studio with many maps, camera angles and avatars.
 2. **Hand-label.** A core set is labeled by hand following the [Labeling Specification](#-labeling-specification). Each box is checked for tightness, not only for presence.
@@ -439,7 +457,9 @@ Each track carries `id_conf`, the estimated chance that its shown ID is right. A
 
 The tracker's appearance models were fine-tuned on avatar sequences rendered in Roblox Studio, where every character's identity is known. Its same-player model was fitted on a few tuning clips and hand-checked YouTube gameplay, never on the test recordings.
 
-### Dataset at a glance
+</details>
+
+<details><summary>Dataset at a glance</summary>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/dataset-dark.png">
@@ -466,7 +486,9 @@ model.train(data="data.yaml", imgsz=1536, epochs=25, batch=5, optimizer="MuSGD",
 
 Set `optimizer` explicitly: the `auto` setting picks different optimizers depending on dataset size. Giraffe can be fine-tuned with RF-DETR's training API; see the [RF-DETR documentation](https://rfdetr.roboflow.com/).
 
-### Development log
+</details>
+
+<details><summary>Development log</summary>
 
 | When | Milestone |
 |---|---|
@@ -487,6 +509,8 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 | Dec 2026 | Orca updated to the version trained with Roblox Studio frames mixed in: from 70.2 to 71.6 mAP50-95, at the same size and speed. |
 | Dec 2026 | Starfish+ tracker released, with its models, a tracking script and a live screen mode. |
 | Dec 2026 | Fast Eagle: the same ensemble as TensorRT FP16 engines, 0.24 to 0.81 s per frame instead of 5.7 s at about the same accuracy, plus a video mode. An offline tracker config adds Eagle's boxes for characters Orca misses. |
+
+</details>
 
 ## 📝 Labeling Specification
 
