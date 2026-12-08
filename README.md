@@ -50,7 +50,7 @@ Try the detectors without installing anything: drop a screenshot into the [onlin
 
 ## 🎮 What you can build
 
-- **Bots and game AI:** give an agent eyes, so it can find, follow or avoid other players and NPCs, and tell them apart.
+- **Game AI:** give NPCs or agents in your own experience or in Roblox Studio eyes, so they can find, follow or avoid characters and tell them apart.
 - **Video analysis:** count players, follow each character through a clip, or find the busiest moments in hours of gameplay.
 - **Dataset labeling:** pre-label new Roblox screenshots and only fix the mistakes, instead of drawing every box by hand ([how the training data was labeled](https://www.youtube.com/watch?v=3P5Tr6R4R_I)).
 - **Fun projects:** [Bad Apple, but it's Roblox screenshots](https://www.youtube.com/watch?v=IgFRKvPhpbA) rebuilds the music video out of thousands of tiny screenshots from the training data.
