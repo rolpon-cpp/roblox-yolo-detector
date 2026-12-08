@@ -554,7 +554,7 @@ This project is licensed under [AGPL-3.0](LICENSE), consistent with the [Ultraly
 
 This project is not affiliated with or endorsed by Roblox Corporation. Roblox is a trademark of Roblox Corporation. Dataset images are screenshots of Roblox gameplay and remain the property of their respective owners.
 
-The models may be used for aim assistance. This use is not prohibited but is discouraged, and related issues or pull requests will not be accepted. Automated input programs violate the [Roblox Terms of Use](https://en.help.roblox.com/hc/en-us/articles/115004647846-Roblox-Terms-of-Use) and may result in account termination.
+This project was made for fun and for learning: it explores object detection, tracking and dataset building on a game with a distinctive art style. It is provided as is, without warranty, and the author is not responsible for how the models or code are used. It is not intended for cheating: using it for aim assistance or other automated input in live servers violates the [Roblox Terms of Use](https://en.help.roblox.com/hc/en-us/articles/115004647846-Roblox-Terms-of-Use) and can lead to account termination, and issues or pull requests about such use will not be accepted. Good places to use it are recorded gameplay, Roblox Studio and your own experiences.
 
 [Claude](https://www.anthropic.com/claude) (Anthropic) assisted with model development, the tracker and documentation. All manual labels and the player names of the tracking test recordings were created or reviewed by the author.
 
