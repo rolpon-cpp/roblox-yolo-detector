@@ -18,6 +18,47 @@ in `models/` are found.
 
 All of them return the same `Detections` object. Accuracy of each setting: see the [README](../README.md#eagle-details).
 
+### What each setting does
+
+Every setting runs the same three stages. They differ in how many passes each stage makes and how the passes run.
+
+1. **Models x views:** several detectors look at the image in different ways: the whole frame at some size, the
+   mirrored frame, or a grid of overlapping tiles (2x2, 3x3, 4x4) so small characters are seen larger. All boxes are
+   merged by weighted box fusion, where a view only counts for or against a box if it could see that spot.
+2. **Zoom:** likely characters (confidence 0.3 or more) are cut out with surroundings 4 times their height and
+   predicted again closer up. These close-ups are fused in as extra views.
+3. **Box tightening:** each box (confidence 0.1 or more) is predicted again in a crop twice its size. Where the
+   close-up box agrees (IoU 0.8 or more), the box moves halfway toward it.
+
+| Setting | Stage 1 | Zoom | Tightening | Public test set mAP50-95 |
+|---|---|---|---|---|
+| `Eagle()` | 14 members from five models (four RF-DETR, one YOLO), 59 passes, PyTorch | up to 20 crops, 8 passes each (four RF-DETR models, plain and mirrored) at 1536 px | one RF-DETR model, plain and mirrored, at 1536 px | 81.2 |
+| `FastDetector("full")` | the same as `Eagle()` | the same | the same | 81.1 |
+| `FastDetector()` ("fast") | 7 members, 26 passes | up to 10 crops, 4 passes each at 1536 px | the same model at 1024 px | 81.0 |
+| `FastDetector("fastest")` | as "fast", but 3x3 tiles run only where a whole-frame box has its centre | as "fast" | as "fast" | 80.9 |
+| `VideoDetector()` | "fast" every 10th frame; in between, the whole-frame views only | on the previous frame's boxes, in the same GPU batch | as "fast" | (video only) |
+
+- **`Eagle()`**: the original, in PyTorch. Each crop is cut on the CPU and run on its own.
+- **`"full"`**: the original's settings, made fast by how they run, not by doing less:
+  - every RF-DETR pass is a TensorRT FP16 engine (about 3 times faster per pass);
+  - the frame is uploaded to the GPU once, and every crop is cut and resized there;
+  - crops that use the same model and size run together in batches.
+
+  Its boxes match the original's within half-precision noise.
+- **`"fast"`** (the default): the "full" engine with fewer passes. Members, zoom and tightening sizes were chosen on
+  tuning images (never the test sets) by accuracy gained per millisecond. It is the best trade-off for images.
+- **`"fastest"`**: "fast" plus tile skipping.
+  - The whole-frame passes run first.
+  - The 3x3 tile passes then run only on tiles that hold the centre of a whole-frame box at confidence 0.1 or more,
+    typically 6 of 18 tiles.
+  - A skipped tile does not vote against any box.
+  - It loses the few characters that only the tiles find, such as very small or partly hidden ones.
+- **`VideoDetector()`**: for the frames of one video, in order.
+  - Every 10th frame gets a full "fast" pass.
+  - The frames in between reuse the previous frame's boxes to place the zoom crops, so all their passes fit in one
+    GPU batch, and they skip the tiles.
+  - On held-out gameplay clips it scored 0.6 points under "fastest" frame by frame, about a third faster.
+
 `FastDetector` and `VideoDetector` need a CUDA GPU, TensorRT (for example `pip install tensorrt-cu12`) and
 `onnxconverter-common`. The first use of each model and input size builds a TensorRT engine in `models/eagle/engines/`
 (about a minute each, 11 engines for the fast setting, about 0.8 GB). Engines are tied to your GPU and TensorRT version.
@@ -171,21 +212,22 @@ Do not share one `VideoDetector` between two videos at the same time: it keeps t
 
 ## Eagle inside the tracker
 
-The offline tracker config `starfish_plus` uses Orca's boxes plus Eagle's confident boxes (0.5+) where Orca has none
+The offline tracker config `starfish_plus_eagle_orca` uses Orca's boxes plus Eagle's confident boxes (0.5+) where Orca has none
 (`rblx_track.components.YoloPlusEagle`, Eagle in video mode). Eagle alone (`EagleDetector`, config
-`kind: "eagle"`) tracked worse, because its extra weak boxes split players into more pieces than the grouping step was
-trained on.
+`kind: "eagle"`, config `starfish_plus_eagle`) tracked worse, because its extra weak boxes split players into more
+pieces than the grouping step was trained on. On the test recordings the union scores about the same as Orca alone
+(within noise), so the default `starfish_plus` stays on Orca.
 
 ```python
 from rblx_track import TrackerPipeline
-pipe = TrackerPipeline("starfish_plus", background=False)    # offline: Orca + Eagle, several minutes per minute of video
+pipe = TrackerPipeline("starfish_plus_eagle_orca", background=False)    # offline: Orca + Eagle, several minutes per minute of video
 for tracks, frame in pipe.run_video("gameplay.mp4"):
     pass
 final = pipe.tracker.history(None)
 ```
 
-`starfish_plus_fast` (Orca, TensorRT) is the real-time version, and `starfish_plus_orca` is the offline one with Orca
-boxes alone (about 5 times faster, slightly lower scores).
+`starfish_plus_fast` (Orca, TensorRT) is the real-time version, and `starfish_plus` the one with Orca boxes alone in
+PyTorch (about 5 times faster).
 
 ## Config files
 

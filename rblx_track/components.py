@@ -55,7 +55,7 @@ class YoloDetector:
 
 class EagleDetector:
     """Eagle, the max-accuracy detector (the eagle package in this repository), as a tracker detector for OFFLINE use
-    (Claude Opus 5.5); the offline Starfish+ uses it through YoloPlusEagle.
+    (Claude Opus 5.5): starfish_plus_eagle uses it alone, starfish_plus_eagle_orca through YoloPlusEagle.
     video=True: eagle.VideoDetector (a full fast pass every key_every frames, lighter passes in between; call
     reset() before a new video); video=False: FastDetector on every frame. config: "fast", "fastest", "full" or a path.
     Returns (N, 5) x1, y1, x2, y2, conf at conf or more, like YoloDetector. `last` keeps the latest output.
@@ -89,10 +89,10 @@ class EagleDetector:
 
 
 class YoloPlusEagle:
-    """the offline Starfish+ detector: Orca's boxes plus Eagle's boxes at extra_conf or more that overlap no Orca box
+    """the starfish_plus_eagle_orca detector: Orca's boxes plus Eagle's boxes at extra_conf or more that overlap no Orca box
     (IoU under extra_iou), so Eagle only adds characters Orca missed. Eagle alone tracked worse than Orca alone (its
-    extra weak boxes break the grouping, whose pair model was fitted on Orca pieces); this union beat or tied Orca on
-    every set of named clips. `last` keeps Eagle's own boxes of the latest frame, `last_yolo` Orca's."""
+    extra weak boxes break the grouping, whose pair model was fitted on Orca pieces); this union scores about the same
+    as Orca alone (within noise) and finds characters Orca misses. `last` keeps Eagle's own boxes of the latest frame, `last_yolo` Orca's."""
 
     def __init__(self, yolo=None, eagle=None, extra_conf=0.5, extra_iou=0.3):
         self.yolo = YoloDetector(**(yolo or {}))

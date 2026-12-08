@@ -1,0 +1,226 @@
+# Tracker API (Starfish+)
+
+How to call the tracker from Python. For how it works and how well it scores, see the
+[README](../README.md#-tracking). For Eagle, the detector some tracker modes use, see the [Eagle API](EAGLE_API.md).
+
+Run your code from the repository root (or add the repository folder to `sys.path`), so that `rblx_track` and the
+models in `models/` are found.
+
+## Which mode to use
+
+A mode is a config file in `rblx_track/configs/`. Pass its name to `TrackerPipeline`.
+
+| Mode | Detector | Use it for | Speed (RTX 5080, 1280x720 video) |
+|---|---|---|---|
+| `starfish_plus_fast` | Orca, TensorRT FP16 | live use (screen capture, bots) | 54 to 75 fps |
+| `starfish_plus` | Orca, PyTorch | video files; the default | about 21 fps |
+| `starfish_plus_eagle_orca` | Orca plus Eagle's extra characters | offline runs that should find more characters | about 3 to 8 fps |
+| `starfish_plus_eagle` | Eagle alone | experiments only (tracks worse) | about 3 to 8 fps |
+| `botsort` | Orca, PyTorch | a baseline: frame-to-frame tracking without recognizing returning players | not measured |
+
+### What each mode does
+
+All four `starfish_plus` modes run the same tracker with the same settings. They differ only in the detector and in
+how the parts run on the GPU.
+
+- **`starfish_plus`**: the reference version.
+  - Orca (YOLO26s at 1536 px) finds the characters in every frame.
+  - The Roblox appearance model and the DINOv2 recognition model describe each box.
+  - The camera motion between frames is measured with sparse optical flow.
+  - Everything runs in PyTorch, so no TensorRT is needed.
+- **`starfish_plus_fast`**: the same tracker, rebuilt for speed. It gives the same IDs within noise.
+  - Orca, the appearance model and the recognition model run as TensorRT FP16 engines. They are built for your GPU on
+    first use, in `models/tracking/engines/` (a few minutes, once).
+  - Each frame is uploaded to the GPU once. Resizing, padding and box filtering (NMS) happen there, and the
+    appearance models cut their crops from the same uploaded frame.
+  - Camera motion is measured on a 640 px copy of the frame, in a thread that runs while the detector works.
+- **`starfish_plus_eagle_orca`**: `starfish_plus` with a second detector.
+  - Eagle runs in video mode: a full pass every 10th frame and lighter passes in between (see
+    [`VideoDetector`](EAGLE_API.md#videodetector)).
+  - Eagle's boxes at confidence 0.5 or more that overlap no Orca box are added to Orca's boxes. So Eagle only adds
+    characters Orca missed (`rblx_track.components.YoloPlusEagle`).
+  - On the test recordings it scores about the same as `starfish_plus` (mean IDF1 83.4 against 82.7, within noise),
+    at about a quarter of the speed.
+  - The first run builds Eagle's engines in `models/eagle/engines/` (about a minute each).
+- **`starfish_plus_eagle`**: Eagle's boxes alone (mean IDF1 76.1). Eagle finds many extra weak boxes. They split
+  players into more, shorter pieces than the grouping step was trained on, so identities suffer. Kept for experiments.
+- **`botsort`**: [BoT-SORT](https://github.com/NirAharon/BoT-SORT) fed with Orca's boxes, the Roblox appearance model
+  and the camera motion. A player who leaves the screen for more than a second, or is hidden that long, comes back
+  under a new ID.
+
+### How Starfish+ tracks
+
+1. **Follow:** BoT-SORT links boxes from frame to frame into pieces. Short, weak pieces (under 1 s with mean
+   confidence under 0.5) are dropped.
+2. **Recognize:** a small learned model rates every pair of pieces that were never on screen together. How likely are
+   they the same player?
+3. **Group:** every 0.25 s, all pieces seen so far are grouped into players (correlation clustering, which can also
+   undo an earlier mistake). A new piece joins a player as soon as it has three looks.
+4. **Twins:** characters that look identical while on screen together get temporary IDs instead of wrong ones.
+
+## Quick start
+
+```python
+import cv2
+from rblx_track import TrackerPipeline, draw
+
+pipe = TrackerPipeline("starfish_plus")
+for tracks, frame in pipe.run_video("gameplay.mp4"):
+    for t in tracks:                               # one dict per character
+        print(t["id"], t["box"], t["id_conf"])
+    cv2.imshow("Starfish+", draw(frame, tracks))
+    if cv2.waitKey(1) == ord("q"):
+        break
+
+final = pipe.tracker.history(None)                 # every frame relabelled with hindsight
+```
+
+Live frames (for example screen capture):
+
+```python
+pipe = TrackerPipeline("starfish_plus_fast")
+while True:
+    frame = grab_frame()                           # your capture, a BGR numpy array
+    tracks = pipe(frame, t=seconds_since_start)    # pass the real time when you cannot keep 30 fps
+```
+
+## Live and final labels
+
+- **Live labels** are what `pipe(frame)` returns at each moment.
+  - A new character is held back (shown with "?" by `draw`) for a fraction of a second, until it is placed.
+  - An ID can still change when the next grouping learns more.
+- **Final labels** are the same frames relabelled with everything learned later:
+  - `pipe.tracker.history(None)`: as known at the end of the run;
+  - `pipe.tracker.history(delay=5.0)`: as known 5 s after each frame.
+
+Final labels are better (the README's scores show both). Use live labels when you must act now, and final labels for
+offline work such as pre-labelling.
+
+## `TrackerPipeline`
+
+```python
+from rblx_track import TrackerPipeline
+TrackerPipeline(tracker="starfish_plus", detector=None, encoder=None, camera=None, fps=30, parallel=False,
+                **tracker_overrides)
+```
+
+Detector, appearance models, camera motion and tracker in one call per frame.
+
+| Argument | Meaning |
+|---|---|
+| `tracker` | a mode name, a path to a config JSON, or a tracker object |
+| `detector` | any callable `image -> (N, 5)` array of x1, y1, x2, y2, conf in pixels. Default: the one the config names, else Orca |
+| `encoder` | any callable `(image, boxes) -> (N, D)` appearance embeddings. Default: the Roblox appearance model |
+| `camera` | any callable `(image, boxes) -> 2x3` camera-motion matrix from the previous frame. Default: sparse optical flow |
+| `fps` | the rate the tracker was tuned at. Keep 30 |
+| `parallel` | measure camera motion in a thread while the detector runs (on in `starfish_plus_fast`) |
+| `**tracker_overrides` | any config value, for example `background=False` |
+
+| Method or field | Does |
+|---|---|
+| `pipe(image, t=None)` | tracks one BGR frame and returns `Tracks`. Frames must come in order. `t` is the time in seconds; the default is frame number / 30 |
+| `pipe.run_video(path, start_s=0.0, end_s=None, video_fps=None)` | yields `(Tracks, image)` for a video file. It takes about 30 frames per second whatever the video's rate, and stamps each with its real time |
+| `pipe.reset()` | forget everything, before a new video |
+| `pipe.speed()` | milliseconds per frame for each part (`detect`, `embed`, `camera`, `track`) |
+| `pipe.tracker` | the tracker: `history(delay)` for final labels |
+| `pipe.detector` | the detector object |
+
+## `Tracks`
+
+What every frame returns.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ids` | int array (n,) | the identity shown now |
+| `boxes` | float array (n, 4) | x1, y1, x2, y2 in pixels |
+| `conf` | float array (n,) | detector confidence |
+| `raw` | int array (n,) | the frame-to-frame (BoT-SORT) track underneath |
+| `settled` | bool array (n,) | `False` while the identity may still change |
+| `id_conf` | float array (n,) | estimated chance that the shown ID is right (NaN for `botsort`) |
+| `temp` | bool array (n,) | an identical-avatar piece with a temporary ID (label "temp n"), not remembered |
+| `step`, `t` | int, float | frame number and time in seconds |
+
+- `len(tracks)` is the number of characters.
+- Iterating gives one dict per character, with the keys `id`, `box`, `conf`, `raw`, `settled`, `id_conf`, `temp`
+  and `label`.
+- `tracks.to_row()` gives a JSON-ready dict: `{"step", "t", "tracks": [[id, x1, y1, x2, y2, conf, id_conf], ...]}`.
+
+## Other functions
+
+| Function | Does |
+|---|---|
+| `draw(image, tracks, thickness=2)` | a copy of the BGR image with each box and its ID drawn; a thin box with "?" while not settled |
+| `list_trackers()` | the mode names you can pass |
+| `load_config(name_or_path)` | a mode's config as a dict |
+| `make_tracker(name_or_path, **overrides)` | the tracker alone, without detector or appearance models (for your own pipeline) |
+
+A tracker made with `make_tracker` takes `FrameInput(boxes, step, t, embs, warp, image, looks)` in
+`tracker.update(...)` and returns `Tracks`.
+
+## Config options (`starfish_plus*`)
+
+The JSON files in `rblx_track/configs/`. Any key can also be overridden as a keyword of `TrackerPipeline` or
+`make_tracker`.
+
+| Key | Meaning |
+|---|---|
+| `class` | the tracker class: `groups` (Starfish+) or `botsort` |
+| `pair_model` | the learned same-player model |
+| `botsort` | BoT-SORT settings: `proximity`, `appearance`, `buffer` (frames a lost track is kept) |
+| `every` | seconds between groupings (0.25) |
+| `background` | group in a background thread (live use). `False` makes runs repeatable |
+| `weak_filter` | drop pieces shorter than `min_steps` frames with mean confidence under `min_conf` |
+| `centre` | centre the appearance embeddings on the running mean of the video |
+| `detector_boxes` | report the detector's box instead of the motion model's |
+| `hide_undecided` | hold back a new piece until it is placed |
+| `id_conf_model` | the calibration behind `id_conf` |
+| `memory_s` | how far back (seconds) a returning player can be recognized (600) |
+| `max_tracks`, `max_samples` | caps that keep the grouping fast on long runs |
+| `history_s` | keep the per-frame output only this many seconds (long live runs without final labels). `None`: keep everything |
+| `decision`, `attach`, `attach_at` | the grouping method (`cc`) and early placement of new pieces (after 3 looks) |
+| `twins` | identical-avatar check; `{}` = on with defaults, `null` = off |
+| `pipeline` | the parts: `detector`, `encoder`, `camera_width`, `parallel`, `look_encoder` (below) |
+
+`pipeline.detector`:
+
+| Key | Meaning |
+|---|---|
+| `kind` | `"yolo"` (default), `"eagle"` or `"yolo+eagle"` |
+| `path`, `imgsz`, `conf` | YOLO weights, input size, lowest confidence kept (0.05) |
+| `engine_imgsz`, `gpu` | build a TensorRT engine at this (height, width) and prepare frames on the GPU (`starfish_plus_fast`) |
+| `config`, `video`, `key_every` | for `"eagle"`: Eagle's setting (`fast`, `fastest`, `full`), video mode, full pass every n frames |
+| `eagle`, `yolo`, `extra_conf`, `extra_iou` | for `"yolo+eagle"`: settings of each detector, and the confidence and overlap limit for Eagle's added boxes |
+
+## Parts (`rblx_track.components`)
+
+Each part can be built and passed to `TrackerPipeline` yourself.
+
+| Class | What it is |
+|---|---|
+| `YoloDetector(path, imgsz=1536, conf=0.05, half=True)` | a YOLO `.pt` or `.engine` through Ultralytics |
+| `GpuYoloDetector(path, imgsz=(864, 1536))` | a YOLO TensorRT engine with the frame prepared on the GPU |
+| `EagleDetector(config="fast", video=True, key_every=10, conf=0.05)` | Eagle (`FastDetector`, or `VideoDetector` with `video=True`). Call `reset()` before a new video |
+| `YoloPlusEagle(yolo=None, eagle=None, extra_conf=0.5, extra_iou=0.3)` | Orca's boxes plus Eagle's extra characters. `last` holds Eagle's own boxes of the last frame |
+| `MaxDetectorAdapter(config=None, min_conf=0.05, half=True)` | the original Eagle in PyTorch (slow) |
+| `RobloxReID`, `FastReID`, `TrtReID` | the Roblox appearance model: PyTorch, PyTorch half precision, TensorRT |
+| `DinoLooks(checkpoint, engine=None)` | the DINOv2 recognition model |
+| `CameraMotion(width=None)` | camera motion between frames (sparse optical flow); `width` shrinks the frame first |
+| `export_engine(pt, imgsz)` | builds a TensorRT engine of a YOLO model, kept in `models/tracking/engines/` |
+
+## Script
+
+```bash
+python examples/track_video.py --source gameplay.mp4 --out tracked.mp4                            # starfish_plus
+python examples/track_video.py --source gameplay.mp4 --tracker starfish_plus_eagle_orca --out tracked.mp4
+python examples/track_video.py --source screen --show                                            # starfish_plus_fast; q to stop
+```
+
+It saves the drawn video and the IDs of every frame. Video files default to `starfish_plus`, and the screen to
+`starfish_plus_fast` (capped at 30 fps). Run `python examples/track_video.py --help` for all options.
+
+## Limits
+
+- Tuned at 30 frames per second. `run_video` and the screen mode keep that rate.
+- One video at a time per pipeline: call `pipe.reset()` before the next one.
+- TensorRT engines are tied to your GPU and TensorRT version.
+- The final labels need the whole run in memory. For hours of live use, set `history_s`.

@@ -167,7 +167,7 @@ for n, t, d in VideoDetector().predict_video("gameplay.mp4", fps=10):   # video 
 python examples/eagle_predict.py --source screenshots/ --out eagle_out --fast
 ```
 
-Every class, argument and config option is described in the [Eagle API](docs/EAGLE_API.md).
+Every setting (what `fast`, `fastest`, `full` and video mode each do), class, argument and config option is described in the [Eagle API](docs/EAGLE_API.md).
 
 ### Tracking (Starfish+)
 
@@ -175,7 +175,7 @@ Every class, argument and config option is described in the [Eagle API](docs/EAG
 import cv2
 from rblx_track import TrackerPipeline, draw
 
-pipe = TrackerPipeline("starfish_plus_fast")      # real time; "starfish_plus" adds Eagle (offline, slower)
+pipe = TrackerPipeline("starfish_plus_fast")      # "starfish_plus" runs without TensorRT
 
 for tracks, frame in pipe.run_video("gameplay.mp4"):
     for t in tracks:                              # one dict per character
@@ -194,7 +194,7 @@ python examples/track_video.py --source gameplay.mp4 --out tracked.mp4
 python examples/track_video.py --source screen --tracker starfish_plus_fast --show   # press q to stop
 ```
 
-The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `models/tracking/engines/`, and the first run of `starfish_plus` builds Eagle's engines in `models/eagle/engines/`; each takes a few minutes once. Video files default to `starfish_plus`, the screen to `starfish_plus_fast`. See [Tracking](#-tracking) for how it works and how well.
+The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `models/tracking/engines/`, and the first run of `starfish_plus_eagle_orca` builds Eagle's engines in `models/eagle/engines/`; each takes a few minutes once. Video files default to `starfish_plus`, the screen to `starfish_plus_fast`. See [Tracking](#-tracking) for how it works and how well. Every mode (what `starfish_plus`, `starfish_plus_fast` and the Eagle modes each do), class and option is described in the [Tracker API](docs/TRACKER_API.md).
 
 ### Export
 
@@ -401,7 +401,7 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 - The values are [IDF1](https://arxiv.org/abs/1609.01775) (%): the share of boxes that carry the right player's ID. Every player was named by hand over the whole clip, so a player who comes back under a new ID counts as a mistake for the rest of the clip.
 - The recordings come from several games and were never used for training. Settings were chosen on other clips and on hand-checked YouTube gameplay. Both sets were scored several times during development, so read the numbers as slightly optimistic.
 - The baseline uses the same detector and the same frame-to-frame tracker, so the gap shows what recognizing returning players adds.
-- The table uses Orca boxes. The offline `starfish_plus` adds Eagle's confident boxes (0.5+) where Orca has none, which finds characters Orca misses. Run end to end from the videos, its mean per-clip final IDF1 is 83.3 on Set 1 and 83.7 on Set 2, against 82.7 and 82.8 with Orca alone (live labels 80.0 and 80.8, against 80.2 and 78.8). Eagle's boxes alone tracked worse (77.2 and 73.9): its extra weak boxes split players into more pieces than the grouping step was trained on.
+- The table uses Orca boxes. `starfish_plus_eagle_orca` adds Eagle's confident boxes (0.5+) where Orca has none, which finds characters Orca misses, but tracks about as well: run end to end from the videos, its mean per-clip final IDF1 over both sets is 83.4 against 82.7 with Orca alone (live labels 80.3 against 79.7), within noise, at about a quarter of the speed. Eagle's boxes alone (`starfish_plus_eagle`) tracked worse (76.1): its extra weak boxes split players into more pieces than the grouping step was trained on.
 - How hard a clip is varies a lot. On single clips run from this repository, a calm clip with 10 players scores 86, while a crowded 14-player fight scores 54.
 
 ### Speed
@@ -409,21 +409,21 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 | Setup | What runs | 1280x720 video | 2560x1440 video |
 |---|---|---|---|
 | `starfish_plus_fast` | TensorRT FP16 engines, frames prepared on the GPU, camera motion in a parallel thread | 54 to 75 fps | about 54 fps |
-| `starfish_plus` | offline: Orca plus Eagle as TensorRT FP16 engines (video mode, a full pass every 10th frame) | about 3 to 8 fps | about 4 fps |
-| `starfish_plus_orca` | the same tracker on Orca alone, PyTorch, no TensorRT needed | about 21 fps | not measured |
+| `starfish_plus` | PyTorch, no TensorRT needed | about 21 fps | not measured |
+| `starfish_plus_eagle_orca` | offline: Orca plus Eagle as TensorRT FP16 engines (video mode, a full pass every 10th frame) | about 3 to 8 fps | about 4 fps |
 
-Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. `starfish_plus_fast` and `starfish_plus_orca` give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
+Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. `starfish_plus_fast` and `starfish_plus` give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
 
 ### Files
 
 | Path | Contents |
 |---|---|
 | [`rblx_track/`](rblx_track) | `TrackerPipeline` (detector, appearance models, camera motion and tracker in one call per frame), the trackers and `draw` |
-| [`rblx_track/configs/`](rblx_track/configs) | `starfish_plus` (offline, with Eagle), `starfish_plus_fast` (real time), `starfish_plus_orca` (offline, Orca only) and `botsort` (the baseline above) |
+| [`rblx_track/configs/`](rblx_track/configs) | `starfish_plus`, `starfish_plus_fast` (real time), `starfish_plus_eagle_orca` and `starfish_plus_eagle` (offline, with Eagle), and `botsort` (the baseline above) |
 | [`models/tracking/`](models/tracking) | the two appearance models, the same-player model and the ID confidence calibration |
 | [`examples/track_video.py`](examples/track_video.py) | tracks a video file or the screen, saves the drawn video and the IDs of every frame |
 
-Each track carries `id_conf`, the estimated chance that its shown ID is right. Any part can be swapped: `TrackerPipeline(detector=..., encoder=..., camera=...)` accepts any callable with the same inputs and outputs, and `rblx_track.components.EagleDetector()` (Eagle alone) or `YoloPlusEagle()` (what `starfish_plus` uses) put Eagle in as the detector for offline runs.
+Each track carries `id_conf`, the estimated chance that its shown ID is right. Any part can be swapped: `TrackerPipeline(detector=..., encoder=..., camera=...)` accepts any callable with the same inputs and outputs, and `rblx_track.components.EagleDetector()` (Eagle alone) or `YoloPlusEagle()` (what `starfish_plus_eagle_orca` uses) put Eagle in as the detector for offline runs.
 
 ## 📚 Training
 
@@ -486,7 +486,7 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 | Nov 2026 | Tracking research: appearance models trained on Roblox Studio avatar sequences, and test recordings with every player named by hand. |
 | Dec 2026 | Orca updated to the version trained with Roblox Studio frames mixed in: from 70.2 to 71.6 mAP50-95, at the same size and speed. |
 | Dec 2026 | Starfish+ tracker released, with its models, a tracking script and a live screen mode. |
-| Dec 2026 | Fast Eagle: the same ensemble as TensorRT FP16 engines, 0.24 to 0.81 s per frame instead of 5.7 s at about the same accuracy, plus a video mode. The offline tracker adds Eagle's boxes for characters Orca misses. |
+| Dec 2026 | Fast Eagle: the same ensemble as TensorRT FP16 engines, 0.24 to 0.81 s per frame instead of 5.7 s at about the same accuracy, plus a video mode. An offline tracker config adds Eagle's boxes for characters Orca misses. |
 
 ## 📝 Labeling Specification
 

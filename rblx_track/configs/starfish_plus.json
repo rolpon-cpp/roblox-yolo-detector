@@ -1,6 +1,6 @@
 {
   "class": "groups",
-  "description": "Starfish+: BoT-SORT with the s1 appearance model follows characters from frame to frame; identities come from grouping all track pieces seen so far with a learned same-player probability and DINOv2 recognition looks (correlation clustering, redone every 0.25 s; a new piece joins a group as soon as it has 3 looks). Avatars that look identical while on screen together get temporary IDs. This version (offline, the default): Orca's boxes plus Eagle's confident boxes (0.5+) where Orca has none (eagle.VideoDetector, a full fast pass every 10th frame), several minutes per minute of video. starfish_plus_fast (Orca, TensorRT) is for live use; starfish_plus_orca is the offline version on Orca alone (faster, slightly lower scores).",
+  "description": "Starfish+: BoT-SORT with the s1 appearance model follows characters from frame to frame; identities come from grouping all track pieces seen so far with a learned same-player probability and DINOv2 recognition looks (correlation clustering, redone every 0.25 s; a new piece joins a group as soon as it has 3 looks). Avatars that look identical while on screen together get temporary IDs. PyTorch parts with Orca boxes, the default for video files; starfish_plus_fast is the same tracker with TensorRT parts for live use, and starfish_plus_eagle_orca adds Eagle for offline runs.",
   "pair_model": "models/tracking/rblx-pairs.pkl",
   "thr": 0.1,
   "botsort": {
@@ -25,17 +25,6 @@
   "pipeline": {
     "look_encoder": {
       "checkpoint": "models/tracking/rblx-looks.pt"
-    },
-    "detector": {
-      "kind": "yolo+eagle",
-      "eagle": {
-        "config": "fast",
-        "video": true,
-        "key_every": 10,
-        "conf": 0.05
-      },
-      "extra_conf": 0.5,
-      "extra_iou": 0.3
     }
   },
   "decision": "cc",
