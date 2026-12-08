@@ -4,3 +4,4 @@ __pycache__/
 models/tracking/engines/
 *.engine
 *.fp16.onnx
+models/eagle/engines/

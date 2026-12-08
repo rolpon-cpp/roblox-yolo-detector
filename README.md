@@ -25,7 +25,7 @@
 Roblox YOLO finds and follows [Roblox](https://www.roblox.com/) characters in screenshots, videos and live gameplay. It has three parts:
 
 - **Four detectors** that find every character in a frame: three built on [Ultralytics YOLO26](https://docs.ultralytics.com/models/yolo26/) and one on [RF-DETR](https://github.com/roboflow/rf-detr), from a 1.5 ms nano model to the most accurate single model.
-- **Eagle**, an ensemble of five detectors for maximum accuracy (about 81% mAP50-95 on the test set). It takes seconds per frame, so it is meant for labeling and offline work.
+- **Eagle**, an ensemble of five detectors for maximum accuracy (about 81% mAP50-95 on the test set). As TensorRT engines it takes 0.24 to 0.8 s per frame (5.7 s in PyTorch), so it is meant for labeling and offline work.
 - **Starfish+**, a tracker that gives every character an ID and keeps it while they move, overlap, and leave the screen and come back. It runs in real time on a modern NVIDIA GPU.
 
 Every model predicts one class, `character`: player avatars, NPCs, custom rigs and dead characters. The training data covers gameplay from several hundred Roblox games. The YOLO models run in [PyTorch](https://pytorch.org/) or as [ONNX](https://onnx.ai/) and [NVIDIA TensorRT](https://developer.nvidia.com/tensorrt) exports.
@@ -72,11 +72,12 @@ cd roblox-yolo-detector
 pip install -r requirements.txt
 ```
 
-Giraffe and Eagle also need the [`rfdetr`](https://pypi.org/project/rfdetr/) package. The fast tracker setup and the real-time overlay need the [TensorRT](https://developer.nvidia.com/tensorrt) Python package that matches the CUDA version of your PyTorch build (for example `tensorrt-cu12` for CUDA 12):
+Giraffe and Eagle also need the [`rfdetr`](https://pypi.org/project/rfdetr/) package. Fast Eagle, the tracker and the real-time overlay need the [TensorRT](https://developer.nvidia.com/tensorrt) Python package that matches the CUDA version of your PyTorch build (for example `tensorrt-cu12` for CUDA 12), and fast Eagle also needs `onnxconverter-common`:
 
 ```bash
 pip install rfdetr
 pip install tensorrt-cu12
+pip install onnxconverter-common
 ```
 
 For other ways to install the frameworks, see the Ultralytics [Quickstart Guide](https://docs.ultralytics.com/quickstart/) and the [RF-DETR repository](https://github.com/roboflow/rf-detr).
@@ -129,7 +130,7 @@ for box, conf in zip(detections.xyxy, detections.confidence):
 
 `predict` returns [supervision](https://supervision.roboflow.com/) `Detections`. Pass a path that includes a folder, as above, or an absolute path: a bare file name is looked up in RF-DETR's download cache instead.
 
-### Eagle (maximum accuracy, slow)
+### Eagle (maximum accuracy)
 
 ```python
 from eagle import Eagle
@@ -148,7 +149,25 @@ Run it from the repository root, so that it finds the weights in `models/`. For 
 python examples/eagle_predict.py --source screenshots/ --out eagle_out --draw --half
 ```
 
-Eagle loads five models at once and needs a CUDA GPU to be practical. It cannot be exported to ONNX or TensorRT.
+Eagle loads five models at once and needs a CUDA GPU to be practical.
+
+**Fast Eagle** runs the same pipeline as TensorRT FP16 engines, in a fraction of a second per frame. The engines are built for your GPU on first use (about a minute each, in `models/eagle/engines/`):
+
+```python
+from eagle import FastDetector, VideoDetector
+
+det = FastDetector()                  # "fastest" skips empty tiles; "full" keeps the original settings
+d = det.predict("screenshot.png")
+
+for n, t, d in VideoDetector().predict_video("gameplay.mp4", fps=10):   # video frames in order
+    print(n, round(t, 1), len(d.above(0.4)))
+```
+
+```bash
+python examples/eagle_predict.py --source screenshots/ --out eagle_out --fast
+```
+
+Every class, argument and config option is described in the [Eagle API](docs/EAGLE_API.md).
 
 ### Tracking (Starfish+)
 
@@ -156,7 +175,7 @@ Eagle loads five models at once and needs a CUDA GPU to be practical. It cannot 
 import cv2
 from rblx_track import TrackerPipeline, draw
 
-pipe = TrackerPipeline("starfish_plus_fast")      # "starfish_plus" runs without TensorRT
+pipe = TrackerPipeline("starfish_plus_fast")      # real time; "starfish_plus" adds Eagle (offline, slower)
 
 for tracks, frame in pipe.run_video("gameplay.mp4"):
     for t in tracks:                              # one dict per character
@@ -175,7 +194,7 @@ python examples/track_video.py --source gameplay.mp4 --out tracked.mp4
 python examples/track_video.py --source screen --tracker starfish_plus_fast --show   # press q to stop
 ```
 
-The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `models/tracking/engines/`, which takes a few minutes once. See [Tracking](#-tracking) for how it works and how well.
+The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `models/tracking/engines/`, and the first run of `starfish_plus` builds Eagle's engines in `models/eagle/engines/`; each takes a few minutes once. Video files default to `starfish_plus`, the screen to `starfish_plus_fast`. See [Tracking](#-tracking) for how it works and how well.
 
 ### Export
 
@@ -232,7 +251,7 @@ There are four single models, from the fastest (Cheetah) to the most accurate (G
 - **Orca** is the recommended model when an NVIDIA GPU is available, and the one the tracker uses.
 - **Rabbit** and **Cheetah** are for lower-end hardware.
 - **Giraffe** is the most accurate single model, for about four to seven times Orca's time per frame.
-- **Eagle** adds about eight more points of mAP on top of Giraffe, but needs several seconds per frame.
+- **Eagle** adds about eight more points of mAP on top of Giraffe, but needs 0.24 to 0.8 s per frame as TensorRT engines (several seconds in PyTorch).
 
 <table align="center">
 <tr>
@@ -283,8 +302,19 @@ The settings are in [`eagle/config.json`](eagle/config.json) and the code is in 
 - The final row was measured again from this repository: the code in `eagle/`, the released weights, Ultralytics 8.4.213, all 200 test images, and boxes down to confidence 0.001. It gives **81.2** mAP50-95 and 92.1 mAP50, and 81.1 with `half=True`. The first three rows come from earlier development runs.
 - **Read the number as about 81, slightly optimistic.** The box tightening stage was kept after a check on this same test set (it added about 0.4 points); the other settings were tuned on a separate set of 416 images that no member trained on. Without tightening, Eagle scores about 80.8.
 - A perfect detector would not score 100 here: two people drawing the same boxes differ by a few pixels, and a noise model fitted to a second blind labeling puts the ceiling near 91 on this test set.
-- **Speed:** a median of 5.7 s per 2560x1440 frame on an RTX 5080 in full precision, and 2.8 s with `half=True` (means 6.5 s and 3.1 s: frames with many characters take longer, because each one is zoomed on and tightened). Eagle is for labeling, dataset building and offline analysis, not real time.
+- **Speed:** a median of 5.7 s per 2560x1440 frame on an RTX 5080 in full precision, and 2.8 s with `half=True` (means 6.5 s and 3.1 s: frames with many characters take longer, because each one is zoomed on and tightened). Fast Eagle (below) brings this to 0.24 to 0.81 s. Eagle is for labeling, dataset building and offline analysis, not real time.
 - Confidences are averages over many views, so they run lower than a single model's. Use 0.4 as a default cutoff, and a lower one (0.2 to 0.3) when missing a small or faint character costs more than an extra box.
+- **Fast Eagle** (`eagle.FastDetector`): the same models and stages as TensorRT FP16 engines, with the frame cut, resized and batched on the GPU. Measured from this repository on the same 200 test images:
+
+  | Setting | mAP<sup>test<br>50-95</sup> | Seconds per 2560x1440 frame (median, RTX 5080) |
+  |---|---|---|
+  | `Eagle()` | 81.2 | 5.7 (2.8 with `half=True`) |
+  | `FastDetector("full")`: the original settings | 81.1 | 0.81 |
+  | `FastDetector()`: 7 of the 14 members, fewer zoom passes, tightening in 1024 px crops | 81.0 | 0.34 |
+  | `FastDetector("fastest")`: also skips tiles where the whole-frame passes found nothing | 80.9 | 0.24 |
+
+  Paired against `Eagle()` on the same images, all three are within noise (-0.1 to -0.3 points). On a second, larger test set the fast settings lose a little more, about 0.7 to 1.0 points.
+- **Video mode** (`eagle.VideoDetector`): for the frames of a video in order, a full fast pass every 10th frame, and in between only the whole-frame passes with zoom crops placed on the previous frame's boxes. On our test recordings (10 frames per second) it was about 30% faster than `"fastest"` per frame, at about 0.6 points lower AP50-95.
 - Eagle does not use Orca, so the Orca update does not change it. The weights of its RF-DETR members are stored in half precision, like Giraffe's, to stay under GitHub's file size limit.
 
 </details>
@@ -371,6 +401,7 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 - The values are [IDF1](https://arxiv.org/abs/1609.01775) (%): the share of boxes that carry the right player's ID. Every player was named by hand over the whole clip, so a player who comes back under a new ID counts as a mistake for the rest of the clip.
 - The recordings come from several games and were never used for training. Settings were chosen on other clips and on hand-checked YouTube gameplay. Both sets were scored several times during development, so read the numbers as slightly optimistic.
 - The baseline uses the same detector and the same frame-to-frame tracker, so the gap shows what recognizing returning players adds.
+- The table uses Orca boxes. The offline `starfish_plus` adds Eagle's confident boxes (0.5+) where Orca has none, which finds characters Orca misses. Run end to end from the videos, its mean per-clip final IDF1 is 83.3 on Set 1 and 83.7 on Set 2, against 82.7 and 82.8 with Orca alone (live labels 80.0 and 80.8, against 80.2 and 78.8). Eagle's boxes alone tracked worse (77.2 and 73.9): its extra weak boxes split players into more pieces than the grouping step was trained on.
 - How hard a clip is varies a lot. On single clips run from this repository, a calm clip with 10 players scores 86, while a crowded 14-player fight scores 54.
 
 ### Speed
@@ -378,20 +409,21 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 | Setup | What runs | 1280x720 video | 2560x1440 video |
 |---|---|---|---|
 | `starfish_plus_fast` | TensorRT FP16 engines, frames prepared on the GPU, camera motion in a parallel thread | 54 to 75 fps | about 54 fps |
-| `starfish_plus` | PyTorch, no TensorRT needed | about 21 fps | not measured |
+| `starfish_plus` | offline: Orca plus Eagle as TensorRT FP16 engines (video mode, a full pass every 10th frame) | about 3 to 8 fps | about 4 fps |
+| `starfish_plus_orca` | the same tracker on Orca alone, PyTorch, no TensorRT needed | about 21 fps | not measured |
 
-Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. Both setups give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
+Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. `starfish_plus_fast` and `starfish_plus_orca` give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
 
 ### Files
 
 | Path | Contents |
 |---|---|
 | [`rblx_track/`](rblx_track) | `TrackerPipeline` (detector, appearance models, camera motion and tracker in one call per frame), the trackers and `draw` |
-| [`rblx_track/configs/`](rblx_track/configs) | `starfish_plus`, `starfish_plus_fast`, and `botsort` (the baseline above) |
+| [`rblx_track/configs/`](rblx_track/configs) | `starfish_plus` (offline, with Eagle), `starfish_plus_fast` (real time), `starfish_plus_orca` (offline, Orca only) and `botsort` (the baseline above) |
 | [`models/tracking/`](models/tracking) | the two appearance models, the same-player model and the ID confidence calibration |
 | [`examples/track_video.py`](examples/track_video.py) | tracks a video file or the screen, saves the drawn video and the IDs of every frame |
 
-Each track carries `id_conf`, the estimated chance that its shown ID is right. Any part can be swapped: `TrackerPipeline(detector=..., encoder=..., camera=...)` accepts any callable with the same inputs and outputs, and `rblx_track.components.MaxDetectorAdapter()` puts Eagle in as the detector for slow offline runs.
+Each track carries `id_conf`, the estimated chance that its shown ID is right. Any part can be swapped: `TrackerPipeline(detector=..., encoder=..., camera=...)` accepts any callable with the same inputs and outputs, and `rblx_track.components.EagleDetector()` (Eagle alone) or `YoloPlusEagle()` (what `starfish_plus` uses) put Eagle in as the detector for offline runs.
 
 ## 📚 Training
 
@@ -454,6 +486,7 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 | Nov 2026 | Tracking research: appearance models trained on Roblox Studio avatar sequences, and test recordings with every player named by hand. |
 | Dec 2026 | Orca updated to the version trained with Roblox Studio frames mixed in: from 70.2 to 71.6 mAP50-95, at the same size and speed. |
 | Dec 2026 | Starfish+ tracker released, with its models, a tracking script and a live screen mode. |
+| Dec 2026 | Fast Eagle: the same ensemble as TensorRT FP16 engines, 0.24 to 0.81 s per frame instead of 5.7 s at about the same accuracy, plus a video mode. The offline tracker adds Eagle's boxes for characters Orca misses. |
 
 ## 📝 Labeling Specification
 
@@ -475,7 +508,7 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 - Leaderboard statues and character figures in game menus cause most false positives.
 - The training data is desktop gameplay. Accuracy on mobile layouts has not been measured.
 - Giraffe needs about four to seven times Orca's time per frame. For real-time use, run it as a TensorRT FP16 engine.
-- Eagle needs several seconds per frame and cannot be exported to TensorRT. It makes the same main errors as the single models: leaderboard statues, dark scenes and very small characters.
+- Eagle needs 0.24 to 0.8 s per frame even as TensorRT engines (several seconds in PyTorch), so it is not real time. It makes the same main errors as the single models: leaderboard statues, dark scenes and very small characters.
 
 **Tracking**
 

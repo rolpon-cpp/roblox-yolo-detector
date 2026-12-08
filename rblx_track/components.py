@@ -53,6 +53,78 @@ class YoloDetector:
         return np.c_[r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()].astype(np.float32).reshape(-1, 5)
 
 
+class EagleDetector:
+    """Eagle, the max-accuracy detector (the eagle package in this repository), as a tracker detector for OFFLINE use
+    (Claude Opus 5.5); the offline Starfish+ uses it through YoloPlusEagle.
+    video=True: eagle.VideoDetector (a full fast pass every key_every frames, lighter passes in between; call
+    reset() before a new video); video=False: FastDetector on every frame. config: "fast", "fastest", "full" or a path.
+    Returns (N, 5) x1, y1, x2, y2, conf at conf or more, like YoloDetector. `last` keeps the latest output.
+    Speed: about 0.1 to 0.4 s per frame (RTX 5080), so a minute of 30 fps video takes several minutes."""
+
+    def __init__(self, config="fast", video=True, key_every=10, conf=0.05, device="cuda:0", **kw):
+        import sys
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        if video:
+            from eagle import VideoDetector
+            self.det = VideoDetector(config, key_every=key_every, device=device, **kw)
+        else:
+            from eagle import FastDetector
+            self.det = FastDetector(config, device=device)
+        self.det.warmup()
+        self.conf = conf
+        self.last = np.zeros((0, 5), np.float32)
+
+    def reset(self):
+        if hasattr(self.det, "reset"):
+            self.det.reset()
+
+    def __call__(self, image):
+        if image.ndim == 3 and image.shape[2] == 4:
+            image = image[:, :, :3]
+        d = self.det.predict(np.ascontiguousarray(image))
+        k = d.conf >= self.conf
+        self.last = np.c_[d.boxes[k], d.conf[k]].astype(np.float32).reshape(-1, 5)
+        return self.last
+
+
+class YoloPlusEagle:
+    """the offline Starfish+ detector: Orca's boxes plus Eagle's boxes at extra_conf or more that overlap no Orca box
+    (IoU under extra_iou), so Eagle only adds characters Orca missed. Eagle alone tracked worse than Orca alone (its
+    extra weak boxes break the grouping, whose pair model was fitted on Orca pieces); this union beat or tied Orca on
+    every set of named clips. `last` keeps Eagle's own boxes of the latest frame, `last_yolo` Orca's."""
+
+    def __init__(self, yolo=None, eagle=None, extra_conf=0.5, extra_iou=0.3):
+        self.yolo = YoloDetector(**(yolo or {}))
+        self.eagle = EagleDetector(**(eagle or {}))
+        self.extra_conf, self.extra_iou = extra_conf, extra_iou
+        self.last = self.last_yolo = np.zeros((0, 5), np.float32)
+
+    def reset(self):
+        self.eagle.reset()
+
+    def __call__(self, image):
+        b = self.yolo(image)
+        e = self.eagle(image)
+        self.last, self.last_yolo = self.eagle.last, b
+        if not len(e):
+            return b
+        m = box_iou(b[:, :4], e[:, :4]).max(0) if len(b) else np.zeros(len(e))
+        keep = (e[:, 4] >= self.extra_conf) & (m < self.extra_iou)
+        return np.r_[b, e[keep]].astype(np.float32).reshape(-1, 5)
+
+
+def box_iou(a, b):
+    x1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    y1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    x2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    y2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    aa = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    bb = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / np.maximum(aa[:, None] + bb[None] - inter, 1e-9)
+
+
 class GpuYoloDetector:
     """a YOLO TensorRT engine with the frame prepared on the GPU: the frame is uploaded
     once, resized and padded there (the same letterbox as Ultralytics, which does it on the CPU) and the boxes are

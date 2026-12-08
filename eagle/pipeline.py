@@ -37,10 +37,16 @@ class Detections:
         k = self.conf >= thr
         return Detections(self.boxes[k], self.conf[k], self.width, self.height)
 
-    def to_yolo_lines(self, with_conf=True):
+    def to_yolo_lines(self, with_conf=False):
+        """YOLO label lines "0 cx cy w h" (normalized), boxes clipped to the frame, boxes under 1 px dropped.
+        with_conf=True adds the confidence as a sixth column (for review tools; Ultralytics training rejects it)."""
         w, h = self.width, self.height
         out = []
         for (x1, y1, x2, y2), c in zip(self.boxes, self.conf):
+            x1, x2 = min(max(float(x1), 0.0), w), min(max(float(x2), 0.0), w)
+            y1, y2 = min(max(float(y1), 0.0), h), min(max(float(y2), 0.0), h)
+            if x2 - x1 < 1 or y2 - y1 < 1:
+                continue
             s = f"0 {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} {(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}"
             out.append(s + (f" {c:.5f}" if with_conf else ""))
         return out

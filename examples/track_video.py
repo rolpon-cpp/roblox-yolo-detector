@@ -105,7 +105,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, help="video file or 'screen'")
     ap.add_argument("--out", default=None, help="drawn output video (.mp4)")
-    ap.add_argument("--tracker", default="starfish_plus", help=", ".join(list_trackers()))
+    ap.add_argument("--tracker", default=None, help=", ".join(list_trackers()) + " (default: starfish_plus_fast for the "
+                    "screen, starfish_plus for video files; starfish_plus runs Eagle and is offline only)")
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--monitor", type=int, default=1)
@@ -118,6 +119,8 @@ def main():
                     help="frame rate of the drawn video (default 30; screen frames are repeated or skipped to match "
                          "real time, so it plays at real speed)")
     a = ap.parse_args()
+    if a.tracker is None:
+        a.tracker = "starfish_plus_fast" if a.source == "screen" else "starfish_plus"
 
     pipe = TrackerPipeline(a.tracker)
     if a.source == "screen" and not a.out and hasattr(pipe.tracker, "history_s"):

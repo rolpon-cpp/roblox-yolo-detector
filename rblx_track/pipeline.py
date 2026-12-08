@@ -28,12 +28,19 @@ class TrackerPipeline:
         prof = getattr(self.tracker, "cfg", {}).get("pipeline") or {}
         if detector is None and prof.get("detector"):
             dc = dict(prof["detector"])
+            kind = dc.pop("kind", "yolo")       # "eagle" / "yolo+eagle": with the max-accuracy detector, offline only
             gpu = dc.pop("gpu", False)          # prepare frames on the GPU (needs an engine)
             if dc.get("engine_imgsz"):
                 from .components import export_engine
                 dc["path"] = export_engine(dc.get("path") or DEFAULT_DETECTOR, tuple(dc["engine_imgsz"]))
                 dc["imgsz"] = tuple(dc.pop("engine_imgsz"))
-            if gpu:
+            if kind == "eagle":
+                from .components import EagleDetector
+                detector = EagleDetector(**dc)
+            elif kind == "yolo+eagle":                    # Orca + Eagle's extra characters (offline Starfish+)
+                from .components import YoloPlusEagle
+                detector = YoloPlusEagle(**dc)
+            elif gpu:
                 from .components import GpuYoloDetector
                 detector = GpuYoloDetector(**dc)
             else:

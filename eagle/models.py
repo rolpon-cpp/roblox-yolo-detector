@@ -65,5 +65,5 @@ def load_model(path, imgsz=None, device="cuda:0", half=False):
     """Picks the wrapper by file extension (.pt = YOLO, .pth = RF-DETR)."""
     if str(path).lower().endswith(".pth"):
         on_gpu = str(device).startswith("cuda")
-        return RfdetrModel(path, device="cuda" if on_gpu else device, half=half and on_gpu)
+        return RfdetrModel(path, device=device, half=half and on_gpu)
     return YoloModel(path, imgsz=imgsz or 1536, device=device)

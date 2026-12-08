@@ -1,0 +1,131 @@
+{
+ "note": "Fastest Eagle: fast_config.json, and RF-DETR tile crops only where a whole-frame box at confidence 0.1 or more has its centre. Use with eagle.FastDetector.",
+ "models": {
+  "rfdetr_c": {
+   "path": "models/eagle/rblx-rfdetr-c.pth"
+  },
+  "giraffe": {
+   "path": "models/rblx-rfdetr-giraffe.pth"
+  },
+  "rfdetr_b": {
+   "path": "models/eagle/rblx-rfdetr-b.pth"
+  },
+  "rfdetr_medium": {
+   "path": "models/eagle/rblx-rfdetr-medium.pth"
+  },
+  "yolo_2048": {
+   "path": "models/eagle/rblx-yolo-2048.pt",
+   "imgsz": 2048
+  }
+ },
+ "stage1": {
+  "members": [
+   {
+    "model": "rfdetr_c",
+    "view": "full@1792",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   },
+   {
+    "model": "rfdetr_medium",
+    "view": "tflip3@1536",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   },
+   {
+    "model": "giraffe",
+    "view": "full@1536",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   },
+   {
+    "model": "rfdetr_b",
+    "view": "full@2048",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   },
+   {
+    "model": "rfdetr_b",
+    "view": "tflip3@1536",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   },
+   {
+    "model": "rfdetr_c",
+    "view": "full@1536",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   },
+   {
+    "model": "yolo_2048",
+    "view": "tiles2@1408",
+    "weight": 1.0,
+    "coord_weight": 1.0
+   }
+  ],
+  "iou_thr": 0.8,
+  "skip": 0.02,
+  "topk": 300,
+  "min_tile_side": 0,
+  "conf_power": {},
+  "skip_empty_tiles": {
+   "thr": 0.1
+  }
+ },
+ "max_det": 300,
+ "zoom": {
+  "lo": 0.3,
+  "hi": 1.0,
+  "max_regions": 10,
+  "weight": 1.0,
+  "coord_weight": 1.0,
+  "skip": 0.02,
+  "iou_thr": 0.8,
+  "enabled": true,
+  "ctx": 4.0,
+  "min_frac": 0.25,
+  "views": [
+   [
+    "giraffe",
+    false,
+    1536
+   ],
+   [
+    "rfdetr_medium",
+    false,
+    1536
+   ],
+   [
+    "rfdetr_b",
+    true,
+    1536
+   ],
+   [
+    "rfdetr_c",
+    true,
+    1536
+   ]
+  ]
+ },
+ "refine": {
+  "enabled": true,
+  "min_conf": 0.1,
+  "max_boxes": 60,
+  "alpha": 0.5,
+  "min_iou": 0.8,
+  "ctx": 2.0,
+  "min_frac": 0.1,
+  "views": [
+   [
+    "giraffe",
+    false,
+    1024
+   ],
+   [
+    "giraffe",
+    true,
+    1024
+   ]
+  ]
+ }
+}
