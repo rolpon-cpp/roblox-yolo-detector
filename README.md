@@ -265,11 +265,11 @@ There are four single models, from the fastest (Cheetah) to the most accurate (G
 
 <table align="center">
 <tr>
-<td align="center" width="20%"><img src="assets/cheetah.png" alt="Cheetah" width="150"/><br/><h3>59.3</h3><sub>mAP50-95</sub><br/><sub>1.6 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/rabbit.png" alt="Rabbit" width="150"/><br/><h3>61.9</h3><sub>mAP50-95</sub><br/><sub>1.5 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/orca.png" alt="Orca" width="150"/><br/><h3>71.6</h3><sub>mAP50-95</sub><br/><sub>2.2 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/giraffe.png" alt="Giraffe" width="150"/><br/><h3>72.7</h3><sub>mAP50-95</sub><br/><sub>9.3 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/eagle.png" alt="Eagle" width="150"/><br/><h3>81.2</h3><sub>mAP50-95</sub><br/><sub>0.24 to 0.8 s per frame</sub></td>
+<td align="center" width="20%"><img src="assets/cheetah.png" alt="Cheetah" width="150"/><br/><b>59.3</b><br/><sub>mAP50-95</sub><br/><sub>1.6 ms per frame</sub></td>
+<td align="center" width="20%"><img src="assets/rabbit.png" alt="Rabbit" width="150"/><br/><b>61.9</b><br/><sub>mAP50-95</sub><br/><sub>1.5 ms per frame</sub></td>
+<td align="center" width="20%"><img src="assets/orca.png" alt="Orca" width="150"/><br/><b>71.6</b><br/><sub>mAP50-95</sub><br/><sub>2.2 ms per frame</sub></td>
+<td align="center" width="20%"><img src="assets/giraffe.png" alt="Giraffe" width="150"/><br/><b>72.7</b><br/><sub>mAP50-95</sub><br/><sub>9.3 ms per frame</sub></td>
+<td align="center" width="20%"><img src="assets/eagle.png" alt="Eagle" width="150"/><br/><b>81.2</b><br/><sub>mAP50-95</sub><br/><sub>0.24 to 0.8 s per frame</sub></td>
 </tr>
 </table>
 
