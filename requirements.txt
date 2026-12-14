@@ -15,3 +15,9 @@ onnx>=1.23
 onnx2torch==1.5.15  # rblx_track patches its converter registry
 mss>=10.2
 dxcam>=0.3; sys_platform == "win32"
+
+# Live tracking at 120 frames a second (rblx_track.fast, examples/track_live.py). Also install CuPy for your CUDA
+# version with its CUDA libraries, for example: pip install "cupy-cuda12x[ctk]" (or "cupy-cuda13x[ctk]"), and TensorRT.
+numba>=0.61
+lap>=0.5.12
+threadpoolctl>=3.5

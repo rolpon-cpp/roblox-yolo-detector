@@ -143,6 +143,9 @@ def make_tracker(name_or_path="starfish_plus", **overrides) -> BaseTracker:
     """a tracker from its config (configs\\<name>.json or a path); the config's "class" names the registered class,
     any keyword overrides a config value"""
     cfg = load_config(name_or_path)
+    if cfg.get("class") == "fast":
+        raise ValueError(f"{name_or_path} runs through rblx_track.fast.FastPipeline (live use at 120 frames a second), "
+                         "not make_tracker or TrackerPipeline")
     cfg.update(overrides)
     cls = _REGISTRY[cfg.pop("class")]
     return cls(**cfg)

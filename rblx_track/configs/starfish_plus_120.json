@@ -1,0 +1,23 @@
+{
+  "class": "fast",
+  "description": "Starfish+ for live use at 120 frames a second (rblx_track.fast.FastPipeline). The same detector, appearance model, look model, BoT-SORT settings and identity grouping as starfish_plus_fast, run by faster code: each model is replayed as one recorded CUDA graph, the camera estimate runs on a small grey frame made on the GPU, and the identity grouping lives in its own process so it can never freeze the boxes. Every frame gets the detector and fresh boxes; match_rate times a second a frame also gets the matching and identity work, the frames in between keep their ids by box overlap. Engines are built for your GPU on first use.",
+  "identity": "starfish_plus_fast",
+  "rate": 120,
+  "id_rate": 30,
+  "match_rate": 30,
+  "match_rate_note": "Two-rate mode: BoT-SORT, the appearance model, the camera estimate and the identity samples run 30 times a second, the rate the tracker was tuned at. null = BoT-SORT on every frame (scored lower on our test clips).",
+  "answer_wait_ms": 6.0,
+  "answer_wait_note": "A matched frame waits until this many ms after it started for its own identity answer (normally there after 1 to 2 ms), so labels show on the frame they belong to. null = never wait.",
+  "engines": {
+    "conf": 0.05
+  },
+  "engines_note": "Add \"detector\", \"reid\" or \"look\" (paths to TensorRT engines, relative to the repository folder) to swap a model; left out, the default engines in models/tracking/engines are used and built on first use.",
+  "matcher": "fast",
+  "camera": {
+    "kind": "corners",
+    "hud_free": true
+  },
+  "camera_note": "corners: BoT-SORT's own camera estimate (sparse optical flow) on the small grey frame, ignoring the HUD margins and the player's own character. {\"kind\": \"grid\"} is a cheaper estimate (about 0.4 ms instead of 1 ms a frame).",
+  "worker_threads": 1,
+  "history_s": 60.0
+}

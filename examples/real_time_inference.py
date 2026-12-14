@@ -4,6 +4,7 @@
 Captures the Roblox window, runs a TensorRT engine of a YOLO model on the GPU (resize, inference and NMS all on the GPU),
 tracks the characters with ByteTrack and draws their boxes on a transparent, click-through overlay on top of the game.
 The script loads a TensorRT .engine file only; it does not run .pt or .pth files, and it does not support Giraffe.
+For boxes with IDs that stay with each character, use the live tracker overlay instead: examples/track_live.py.
 
 1. Build the engine on the GPU that will run it, from the repository root (input shape matches the model's 16:9 input):
        yolo export model=models/rblx-yolo-cheetah.pt format=engine quantize=fp16 batch=1 imgsz=576,1024
@@ -93,10 +94,12 @@ def find_program_hwnd():
 hwnd = find_program_hwnd()
 print(f"Capturing: {win32gui.GetWindowText(hwnd)} (hwnd={hwnd})")
 
+# minimum_update_interval 1 ms: by default Windows hands over at most about 60 frames a second however fast the game draws
 capture = WindowsCapture(
     cursor_capture=False,
     draw_border=False,
     window_hwnd=hwnd,
+    minimum_update_interval=1,
 )
 
 latest_frame = None
@@ -130,9 +133,14 @@ font = pygame.font.SysFont("Arial", 15)
 pyg_hwnd = window.handle
 
 win32gui.SetWindowPos(pyg_hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
+# click-through, colour-keyed, and never takes the keyboard focus (a game that is not the active window may slow down)
 win32gui.SetWindowLong(pyg_hwnd, win32con.GWL_EXSTYLE, win32gui.GetWindowLong(
-    pyg_hwnd, win32con.GWL_EXSTYLE) | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT)
+    pyg_hwnd, win32con.GWL_EXSTYLE) | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_NOACTIVATE)
 win32gui.SetLayeredWindowAttributes(pyg_hwnd, win32api.RGB(0, 0, 0), 0, win32con.LWA_COLORKEY)
+try:
+    win32gui.SetForegroundWindow(hwnd)       # give the focus back to the game
+except Exception:  # noqa: BLE001
+    pass
 
 running = True
 
@@ -202,10 +210,58 @@ def yolo_track():
             time.sleep(spare)                # leave GPU time for the game
 
 
+class RectSender(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("w", ctypes.c_int), ("h", ctypes.c_int)]
+
+
+try:     # send Windows only the rectangles that changed: a full flip of a 1440p overlay moves about 15 MB per redraw
+    import os
+    _sdl = ctypes.CDLL(os.path.join(os.path.dirname(pygame.__file__), "SDL2.dll"))
+    _sdl.SDL_GetWindowFromID.restype = ctypes.c_void_p
+    _sdl.SDL_UpdateWindowSurfaceRects.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    _sdl_win = _sdl.SDL_GetWindowFromID(window.id)
+except Exception:  # noqa: BLE001
+    _sdl = _sdl_win = None
+
+
+def present(boxes, _st={"old": [], "size": None, "last": None}):
+    screen = window.get_surface()
+    if not screen:
+        return
+    new = [(int(x1) - 2, int(y1) - 2, int(x2 - x1) + 4, int(y2 - y1) + 4) for x1, y1, x2, y2 in boxes]
+    if _sdl is None or not _sdl_win or screen.get_size() != _st["size"]:
+        _st["size"] = screen.get_size()          # first frame or resized: everything once
+        screen.fill((0, 0, 0, 255))
+        for x, y, w, h in new:
+            pygame.draw.rect(screen, (255, 10, 10), (x + 2, y + 2, w - 4, h - 4), 3)
+        _st["old"], _st["last"] = new, new
+        window.flip()
+        return
+    if new == _st["last"]:
+        return                                   # nothing moved: nothing to send
+    for r in _st["old"]:
+        screen.fill((0, 0, 0, 255), r)           # black is the transparent colour
+    for x, y, w, h in new:
+        pygame.draw.rect(screen, (255, 10, 10), (x + 2, y + 2, w - 4, h - 4), 3)
+    W, H = _st["size"]
+    rects = []
+    for x, y, w, h in _st["old"] + new:
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
+        if x1 > x0 and y1 > y0:
+            rects.append((x0, y0, x1 - x0, y1 - y0))
+    _st["old"], _st["last"] = new, new
+    if rects:
+        arr = (RectSender * len(rects))(*rects)
+        if _sdl.SDL_UpdateWindowSurfaceRects(_sdl_win, arr, len(rects)) != 0:
+            _st["size"] = None                   # SDL refused: full redraw next time
+
+
 threading.Thread(target=yolo_track, daemon=True).start()
 
+OVERLAY_FPS = 240    # unchanged boxes cost nothing to redraw (nothing is sent)
+
 try:
-    clock = pygame.time.Clock()
+    due = time.perf_counter()
     last_geo, last_print, n = 0.0, time.time(), 0
     pos = size = None
     while running:
@@ -225,18 +281,14 @@ try:
                 size = (program_window["w"], program_window["h"])
                 window.size = size
 
-        screen = window.get_surface()
-        if screen:
-            screen.fill((0, 0, 0, 255))
-            for x1, y1, x2, y2 in rects:
-                pygame.draw.rect(screen, (255, 10, 10), (int(x1), int(y1), int(x2 - x1), int(y2 - y1)), 3)
-        window.flip()
+        present(rects)
 
         n += 1
         if time.time() - last_print > 2:
             print(f"Overlay FPS: {n / (time.time() - last_print):.0f}")
             last_print, n = time.time(), 0
-        clock.tick(60)
+        due = max(due + 1.0 / OVERLAY_FPS, time.perf_counter())     # pygame's clock is too coarse at this rate
+        time.sleep(max(0.0, due - time.perf_counter()))
 finally:
     running = False
     pygame.quit()

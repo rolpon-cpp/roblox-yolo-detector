@@ -72,12 +72,13 @@ cd roblox-yolo-detector
 pip install -r requirements.txt
 ```
 
-Giraffe and Eagle also need the [`rfdetr`](https://pypi.org/project/rfdetr/) package. Fast Eagle, the tracker and the real-time overlay need the [TensorRT](https://developer.nvidia.com/tensorrt) Python package that matches the CUDA version of your PyTorch build (for example `tensorrt-cu12` for CUDA 12), and fast Eagle also needs `onnxconverter-common`:
+Giraffe and Eagle also need the [`rfdetr`](https://pypi.org/project/rfdetr/) package. Fast Eagle, the tracker and the real-time overlays need the [TensorRT](https://developer.nvidia.com/tensorrt) Python package that matches the CUDA version of your PyTorch build (for example `tensorrt-cu12` for CUDA 12), fast Eagle also needs `onnxconverter-common`, and the live tracker at 120 frames a second also needs [CuPy](https://cupy.dev/) for the same CUDA version:
 
 ```bash
 pip install rfdetr
 pip install tensorrt-cu12
 pip install onnxconverter-common
+pip install "cupy-cuda12x[ctk]"
 ```
 
 For other ways to install the frameworks, see the Ultralytics [Quickstart Guide](https://docs.ultralytics.com/quickstart/) and the [RF-DETR repository](https://github.com/roboflow/rf-detr).
@@ -202,6 +203,31 @@ The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `m
 
 </details>
 
+<details><summary>Live tracking at 120 frames a second</summary>
+
+[`examples/track_live.py`](examples/track_live.py) draws every character's box and ID over the Roblox window, up to 120 frames a second. It runs the same tracker through `rblx_track.fast.FastPipeline` (config `starfish_plus_120`): about 3 ms a frame at 1440p on an RTX 5080, with the identity grouping in its own process so it never freezes the boxes. It needs Windows, an NVIDIA GPU, TensorRT and CuPy.
+
+```bash
+python examples/track_live.py                 # start Roblox first; F6 quits
+python examples/track_live.py --bench 30      # 30 s speed check: time per frame, skipped frames
+```
+
+The first run builds the TensorRT engines for your GPU (a few minutes, once). In your own code:
+
+```python
+from rblx_track.fast import FastPipeline
+
+pipe = FastPipeline()                         # configs/starfish_plus_120.json
+pipe.warmup((1440, 2560, 4))                  # optional: prepare the GPU for this frame size
+tracks = pipe(frame, t=seconds)               # BGR or BGRA uint8 frames, in order
+print(tracks.ids, tracks.boxes, tracks.id_conf)
+pipe.close()
+```
+
+See [Live at 120 frames a second](docs/TRACKER_API.md#live-at-120-frames-a-second-rblx_trackfast) for how it works and its options.
+
+</details>
+
 <details><summary>Export</summary>
 
 Export the YOLO models to [ONNX](https://docs.ultralytics.com/integrations/onnx/) or [TensorRT](https://docs.ultralytics.com/integrations/tensorrt/) with [Export mode](https://docs.ultralytics.com/modes/export/). Use a fixed 16:9 input that matches the model, so a 16:9 frame fills it without padding:
@@ -226,7 +252,7 @@ TensorRT engines must be built on the GPU that will run them. Giraffe exports wi
 
 <details><summary>Real-time overlay (TensorRT only)</summary>
 
-[`examples/real_time_inference.py`](examples/real_time_inference.py) draws live boxes over the Roblox window. It captures the game window with [windows-capture](https://pypi.org/project/windows-capture/), runs a TensorRT engine with resizing and [non-maximum suppression](https://docs.pytorch.org/vision/stable/generated/torchvision.ops.nms.html) on the GPU, follows characters with [ByteTrack](https://arxiv.org/abs/2110.06864), and draws the boxes on a transparent, click-through [pygame-ce](https://pyga.me/) window.
+[`examples/real_time_inference.py`](examples/real_time_inference.py) draws live boxes over the Roblox window, without IDs (for boxes with IDs, use [`examples/track_live.py`](examples/track_live.py) above). It captures the game window with [windows-capture](https://pypi.org/project/windows-capture/), runs a TensorRT engine with resizing and [non-maximum suppression](https://docs.pytorch.org/vision/stable/generated/torchvision.ops.nms.html) on the GPU, follows characters with [ByteTrack](https://arxiv.org/abs/2110.06864), and draws the boxes on a transparent, click-through [pygame-ce](https://pyga.me/) window.
 
 > [!IMPORTANT]
 > The real-time overlay only works with **TensorRT engines**. It does not load `.pt` or `.pth` files and does not support Giraffe. It needs Windows, an NVIDIA GPU and the TensorRT Python package.
@@ -424,11 +450,14 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 
 | Setup | What runs | 1280x720 video | 2560x1440 video |
 |---|---|---|---|
+| `starfish_plus_120` | live use: the same tracker through `rblx_track.fast` (recorded CUDA graphs, identity grouping in its own process) | | 120 fps, about 3 ms a frame |
 | `starfish_plus_fast` | TensorRT FP16 engines, frames prepared on the GPU, camera motion in a parallel thread | 54 to 75 fps | about 54 fps |
 | `starfish_plus` | PyTorch, no TensorRT needed | about 21 fps | not measured |
 | `starfish_plus_eagle_orca` | offline: Orca plus Eagle as TensorRT FP16 engines (video mode, a full pass every 10th frame) | about 3 to 8 fps | about 4 fps |
 
 Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. `starfish_plus_fast` and `starfish_plus` give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
+
+`starfish_plus_120` was measured on live 2560x1440 frames at 120 frames a second: 2.9 ms a frame on average, the slowest 6.6 ms, none over the 8.3 ms a frame has at 120. With the game running on the same PC it took about 3.3 ms a frame and the game kept its frame rate. In very crowded scenes (about 30 characters) about 1% of frames take longer than 8.3 ms. Every frame gets the detector and fresh boxes; 30 times a second, the rate the tracker was tuned at, a frame also gets the matching and identity work, and the frames in between keep their IDs by box overlap. Its IDs score the same as `starfish_plus_fast` within noise. On a slower GPU, expect fewer frames a second: the detector alone takes 1.3 ms of GPU time a frame on an RTX 5080.
 
 </details>
 
@@ -440,6 +469,8 @@ Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video incl
 | [`rblx_track/configs/`](rblx_track/configs) | `starfish_plus`, `starfish_plus_fast` (real time), `starfish_plus_eagle_orca` and `starfish_plus_eagle` (offline, with Eagle), and `botsort` (the baseline above) |
 | [`models/tracking/`](models/tracking) | the two appearance models, the same-player model and the ID confidence calibration |
 | [`examples/track_video.py`](examples/track_video.py) | tracks a video file or the screen, saves the drawn video and the IDs of every frame |
+| [`rblx_track/fast/`](rblx_track/fast) | `FastPipeline`: the tracker for live use at 120 frames a second (config `starfish_plus_120`) |
+| [`examples/track_live.py`](examples/track_live.py) | live overlay with IDs over the Roblox window, up to 120 frames a second |
 
 Each track carries `id_conf`, the estimated chance that its shown ID is right. Any part can be swapped: `TrackerPipeline(detector=..., encoder=..., camera=...)` accepts any callable with the same inputs and outputs, and `rblx_track.components.EagleDetector()` (Eagle alone) or `YoloPlusEagle()` (what `starfish_plus_eagle_orca` uses) put Eagle in as the detector for offline runs.
 
@@ -511,6 +542,7 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 | Dec 2026 | Orca updated to the version trained with Roblox Studio frames mixed in: from 70.2 to 71.6 mAP50-95, at the same size and speed. |
 | Dec 2026 | Starfish+ tracker released, with its models, a tracking script and a live screen mode. |
 | Dec 2026 | Fast Eagle: the same ensemble as TensorRT FP16 engines, 0.24 to 0.81 s per frame instead of 5.7 s at about the same accuracy, plus a video mode. An offline tracker config adds Eagle's boxes for characters Orca misses. |
+| Dec 2026 | Live tracking at 120 frames a second (`starfish_plus_120`, `examples/track_live.py`): about 3 ms a frame instead of 12, with the same IDs. The tracker's memory now forgets sub-second pieces first in long crowded sessions. The detection overlay sends only changed parts of its window and no longer takes the keyboard focus. |
 
 </details>
 
@@ -542,7 +574,7 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 - Live labels can still change: a new character first shows "?", and the next grouping may move a piece to another player.
 - The scores come from about 13 minutes of test recordings in a handful of games. Other games, camera styles and frame rates may score differently.
 - Players dressed identically get temporary IDs, and only after they have been seen together for a while.
-- The tracker needs a CUDA GPU. The fast setup needs TensorRT, and its engines are built once per GPU.
+- The tracker needs a CUDA GPU. The fast setup needs TensorRT, and its engines are built once per GPU. The 120 frames a second figures are from an RTX 5080: a slower GPU that also draws the game will track fewer frames a second.
 
 ## 🤝 Contribute
 

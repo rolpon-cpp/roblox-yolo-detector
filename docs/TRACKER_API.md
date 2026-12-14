@@ -12,6 +12,7 @@ A mode is a config file in `rblx_track/configs/`. Pass its name to `TrackerPipel
 
 | Mode | Detector | Use it for | Speed (RTX 5080, 1280x720 video) |
 |---|---|---|---|
+| `starfish_plus_120` | Orca, TensorRT FP16 | live use at up to 120 frames a second, through `rblx_track.fast.FastPipeline` (below) | 120 fps live at 1440p, about 3 ms a frame |
 | `starfish_plus_fast` | Orca, TensorRT FP16 | live use (screen capture, bots) | 54 to 75 fps |
 | `starfish_plus` | Orca, PyTorch | video files; the default | about 21 fps |
 | `starfish_plus_eagle_orca` | Orca plus Eagle's extra characters | offline runs that should find more characters | about 3 to 8 fps |
@@ -207,12 +208,59 @@ Each part can be built and passed to `TrackerPipeline` yourself.
 | `CameraMotion(width=None)` | camera motion between frames (sparse optical flow); `width` shrinks the frame first |
 | `export_engine(pt, imgsz)` | builds a TensorRT engine of a YOLO model, kept in `models/tracking/engines/` |
 
+## Live at 120 frames a second (`rblx_track.fast`)
+
+`FastPipeline` runs the tracker of `starfish_plus_fast` (same models, same settings, same identity grouping) with code
+built for live frames. Use it instead of `TrackerPipeline` for screen capture and bots.
+
+```python
+from rblx_track.fast import FastPipeline
+
+pipe = FastPipeline("starfish_plus_120", rate=120)   # rate: frames a second you will feed it
+pipe.warmup((1440, 2560, 4))                         # optional: record the GPU work for this frame size
+tracks = pipe(frame, t=seconds)                      # BGR or BGRA uint8, frames in order, t = capture time
+pipe.close()                                         # stops the identity process
+```
+
+`tracks` is a [`Tracks`](#tracks) object: `ids`, `boxes`, `conf`, `id_conf` and `settled` per character.
+
+How it is fast:
+
+- Each TensorRT engine run is recorded once as a CUDA graph and replayed with one call. On Windows launching an engine
+  layer by layer costs more processor time than the GPU needs to run it.
+- One GPU kernel prepares the frame for the detector and another cuts the crops for the appearance models.
+- Every frame gets the detector and fresh boxes. `match_rate` times a second (30, the rate the tracker was tuned at)
+  a frame also gets the appearance model, the camera estimate, BoT-SORT and the recognition model, and is a sample
+  for the identity grouping. The frames in between keep their IDs by box overlap with the last matched frame.
+- The identity grouping runs in its own process, so a long regrouping in a crowded scene never freezes the boxes.
+- The camera estimate runs on a small grey copy of the frame made on the GPU, away from the HUD and the player's own
+  character.
+
+Options and methods:
+
+| | |
+|---|---|
+| `FastPipeline(config, rate=None, sync=False, history=False, camera=None)` | `rate`: frames a second (default: the config's 120). `sync=True`: the identity grouping runs inside the call (repeatable, for tests). `history=True`: keep everything for `history()` |
+| `pipe.slots()` | a `FrameSlots` for handing frames over from a capture thread without an extra copy (see `examples/track_live.py`) |
+| `pipe.history(delay=None)` | final labels, as for `TrackerPipeline` (needs `history=True`) |
+| `pipe.speed()` | time per frame and per part, and the frames that took over 8.3 ms |
+| `pipe.identity_stats()` | pieces remembered, last regrouping time, how far the labels are behind |
+| `rblx_track.fast.run_clip(config, video, start, end, video_fps, rate, paced=True)` | runs a video stretch as live frames and returns the tracks and speed figures (a speed check without the game) |
+
+Config options of `starfish_plus_120`: `identity` (the config whose tracker settings are used), `rate`, `match_rate`
+(null: BoT-SORT on every frame, which scored lower), `answer_wait_ms` (how long a matched frame waits for its own
+identity answer), `camera` (`{"kind": "corners"}` or the cheaper `{"kind": "grid"}`), and `engines`: add `detector`,
+`reid` or `look` with a path to a TensorRT engine to swap a model. The detector engine must take `images` 1x3xHxW and
+give `output0` 1x5xA (a one-class YOLO exported with `end2end=False`); the appearance and recognition engines take
+`images` Nx3xhxw and give Nx512.
+
 ## Script
 
 ```bash
 python examples/track_video.py --source gameplay.mp4 --out tracked.mp4                            # starfish_plus
 python examples/track_video.py --source gameplay.mp4 --tracker starfish_plus_eagle_orca --out tracked.mp4
 python examples/track_video.py --source screen --show                                            # starfish_plus_fast; q to stop
+python examples/track_live.py                                                                    # starfish_plus_120 overlay; F6 to stop
 ```
 
 It saves the drawn video and the IDs of every frame. Video files default to `starfish_plus`, and the screen to
@@ -220,7 +268,8 @@ It saves the drawn video and the IDs of every frame. Video files default to `sta
 
 ## Limits
 
-- Tuned at 30 frames per second. `run_video` and the screen mode keep that rate.
+- Tuned at 30 frames per second. `run_video` and the screen mode keep that rate; `FastPipeline` tracks more frames
+  but does its matching and identity work 30 times a second.
 - One video at a time per pipeline: call `pipe.reset()` before the next one.
 - TensorRT engines are tied to your GPU and TensorRT version.
 - The final labels need the whole run in memory. For hours of live use, set `history_s`.

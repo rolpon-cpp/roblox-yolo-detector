@@ -376,7 +376,13 @@ class GroupTracker(BaseTracker):
     def __init__(self, pair_model, thr=0.1, botsort=None, fps=30, every=1.0, weak_filter=None, centre=True,
                  centre_min=20, detector_boxes=True, background=False, hide_undecided=True, memory_s=600.0,
                  max_tracks=300, max_samples=900, looks_from="looks", id_conf_model=None, decision="average",
-                 attach=False, attach_at=3, twins=None, history_s=None, **cfg):
+                 attach=False, attach_at=3, twins=None, history_s=None, forget_short=None, **cfg):
+        # forget_short: when more than max_tracks pieces are remembered, pieces shorter than min_s that ended more than
+        # grace_s ago are forgotten first (oldest first), before the oldest-first rule. In long crowded scenes flickers
+        # on background shapes otherwise push real characters out of memory. None/False: off; a dict of
+        # {"min_s", "grace_s"} (may be empty): on.
+        fs = forget_short if isinstance(forget_short, dict) else ({} if forget_short else None)
+        self.forget_short = None if fs is None else (float(fs.get("min_s", 1.0)), float(fs.get("grace_s", 5.0)))
         super().__init__(**cfg)
         # history_s: keep per-frame output and label snapshots only this many seconds back (live use without a final
         # relabelling; memory stays flat). None: keep everything (history() then covers the whole run).
@@ -411,7 +417,7 @@ class GroupTracker(BaseTracker):
         if self._job is not None:
             self._job.join()
         self._job = None
-        self.l1 = BotSortLayer(**self.bs_cfg)
+        self.l1 = self._make_l1()
         self.T, self.conf, self.frozen = {}, {}, {}
         self.esum, self.en = None, 0
         self.names, self.qual = {}, {}
@@ -431,6 +437,10 @@ class GroupTracker(BaseTracker):
         from . import twins as TW
         self.twin = TW.TwinFinder(**self.twin_cfg) if self.twin_cfg is not None else None
         self.twin_tried = set()  # twins: new pieces already checked against the known twin looks
+
+    def _make_l1(self):
+        """the frame-to-frame layer; rblx_track.fast overrides it to feed in matches made elsewhere"""
+        return BotSortLayer(**self.bs_cfg)
 
     def _weak(self, tid):
         if not self.weak:
@@ -522,6 +532,13 @@ class GroupTracker(BaseTracker):
             if self.memory_s and it[-1][0] < now - self.memory_s:
                 gone.append(t)
         strong = [t for t in self.T if not self._weak(t) and t not in gone]
+        if len(strong) > self.max_tracks and self.forget_short:
+            min_s, grace_s = self.forget_short
+            short = [t for t in strong if len(self.T[t]) < min_s * self.fps and self.T[t][-1][0] < now - grace_s]
+            drop = sorted(short, key=lambda t: self.T[t][-1][0])[:len(strong) - self.max_tracks]
+            gone += drop
+            drop = set(drop)
+            strong = [t for t in strong if t not in drop]
         if len(strong) > self.max_tracks:
             gone += sorted(strong, key=lambda t: self.T[t][-1][0])[:len(strong) - self.max_tracks]
         for t in gone:

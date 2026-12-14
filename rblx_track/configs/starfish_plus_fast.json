@@ -21,6 +21,10 @@
   "id_conf_model": "models/tracking/rblx-idconf.pkl",
   "memory_s": 600.0,
   "max_tracks": 300,
+  "forget_short": {
+    "min_s": 1.0,
+    "grace_s": 5.0
+  },
   "max_samples": 900,
   "pipeline": {
     "detector": {
