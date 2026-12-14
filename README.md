@@ -81,6 +81,13 @@ pip install onnxconverter-common
 pip install "cupy-cuda12x[ctk]"
 ```
 
+Check that everything is in place (each missing part is named with the command that fixes it; `--build` also builds the tracker's TensorRT engines for your GPU and times the live tracker):
+
+```bash
+python check_setup.py
+python check_setup.py --build
+```
+
 For other ways to install the frameworks, see the Ultralytics [Quickstart Guide](https://docs.ultralytics.com/quickstart/) and the [RF-DETR repository](https://github.com/roboflow/rf-detr).
 
 </details>
