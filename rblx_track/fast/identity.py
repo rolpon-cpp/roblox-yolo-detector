@@ -129,7 +129,11 @@ class IdentityWorker:
         self.sent = self.got = 0
         self.worst = dict(pieces=0, regroup_ms=0.0, lag_ms=0.0, backlog=0)
         self.info = dict(pieces=0, regroup_ms=0.0, lag_ms=0.0, backlog=0)
-        self._wait("ready", start_timeout)
+        try:
+            self._wait("ready", start_timeout)
+        except BaseException:
+            self.close()
+            raise
 
     def _wait(self, kind, timeout):
         end = time.perf_counter() + timeout
@@ -165,6 +169,9 @@ class IdentityWorker:
     _latest = None
 
     def send(self, step, t, rows, boxes, looks):
+        if not self.proc.is_alive():
+            self.poll()  # surface a queued traceback before the generic exit error
+            raise RuntimeError("the identity process ended")
         self.q_in.put(("frame", step, t, rows, boxes, looks, time.perf_counter()))
         self.sent += 1
 
@@ -216,9 +223,17 @@ class IdentityWorker:
         self.sent = self.got = 0
 
     def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         try:
             self.q_in.put(("stop",))
             self.proc.join(3.0)
         finally:
             if self.proc.is_alive():
                 self.proc.terminate()
+                self.proc.join(1.0)
+            # The input feeder can otherwise hang at exit if its reader died.
+            self.q_in.cancel_join_thread()
+            self.q_in.close()
+            self.q_out.close()

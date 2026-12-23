@@ -258,7 +258,7 @@ give `output0` 1x5xA (a one-class YOLO with external NMS using the pinned export
 
 Call `pipe.reset()` between independent recordings. It clears prior detections, camera history and tracker state. Timing totals remain cumulative. The first sampled frame is `int(start_s * video_fps)` and has timestamp zero. Sampling continues from that frame with an integer stride. The end frame is exclusive. Pass positive finite rates and nonnegative times. If video metadata lacks a usable frame rate, the fallback is 30 fps. Supply `video_fps` to override it.
 
-An unreadable file or failed seek raises an exception. A monitor capture error or failed writer also stops the video example. Use a separate output filename and keep the recording dimensions fixed. The live window overlay can resize and drops stale buffers when dimensions change. Its `--overlay-fps` must be positive.
+An unreadable file or failed seek raises an exception. If the live identity worker exits, the next submission raises an error and stops adding frames to the queue. A monitor capture error or failed writer also stops the video example. Use a separate output filename and keep the recording dimensions fixed. The live window overlay can resize and drops stale buffers when dimensions change. Its `--overlay-fps` must be positive.
 
 ## Script
 

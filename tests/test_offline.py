@@ -77,6 +77,24 @@ class Offline(unittest.TestCase):
             self.assertEqual(len(rows), 4)
             self.assertEqual(rows[-1][1].shape, (48, 64, 3))
 
+    def test_identity_worker_exit(self):
+        from rblx_track.fast.identity import IdentityWorker
+        worker = IdentityWorker.__new__(IdentityWorker)
+        worker.proc, worker.q_in, worker.q_out = Mock(), Mock(), queue.Queue()
+        worker.proc.is_alive.return_value = False
+        worker.q_out.put(("error", "details"))
+        with self.assertRaisesRegex(RuntimeError, "details"):
+            worker.send(1, 0, [], [], [])
+        with self.assertRaisesRegex(RuntimeError, "process ended"):
+            worker.send(2, 0, [], [], [])
+        worker.q_in.put.assert_not_called()
+        with patch("multiprocessing.get_context") as context, patch.object(
+                IdentityWorker, "_wait", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                IdentityWorker()
+            context.return_value.Process.return_value.terminate.assert_called_once()
+            context.return_value.Queue.return_value.cancel_join_thread.assert_called_once()
+
     def test_timing(self):
         pipe = Mock(fps=30)
         cap = capture()
