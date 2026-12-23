@@ -41,7 +41,7 @@ def main():
     a = ap.parse_args()
 
     src = Path(a.source)
-    paths = [src] if src.is_file() else sorted(p for p in src.iterdir() if p.suffix.lower() in EXT)
+    paths = [src] if src.is_file() else sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() in EXT)
     out = Path(a.out)
     (out / "labels").mkdir(parents=True, exist_ok=True)
     if a.save_conf:
@@ -54,9 +54,15 @@ def main():
         det = FastDetector(a.fast, device=a.device)
     else:
         det = Eagle(device=a.device, half=a.half)
+    if not paths:
+        ap.error("no supported image files found")
+    if len({p.stem.casefold() for p in paths}) != len(paths):
+        ap.error("duplicate image stems would overwrite labels")
     t0 = time.time()
     for k, p in enumerate(paths):
         img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"cannot decode image: {p}")
         d = det.predict(img)
         lines = d.above(a.label_conf).to_yolo_lines()
         (out / "labels" / (p.stem + ".txt")).write_text("\n".join(lines) + ("\n" if lines else ""))
@@ -64,7 +70,9 @@ def main():
             lines = d.above(a.min_conf).to_yolo_lines(with_conf=True)
             (out / "labels_conf" / (p.stem + ".txt")).write_text("\n".join(lines) + ("\n" if lines else ""))
         if a.draw:
-            cv2.imwrite(str(out / "drawn" / (p.stem + ".jpg")), d.draw(img, a.thr))
+            target = out / "drawn" / (p.stem + ".jpg")
+            if not cv2.imwrite(str(target), d.draw(img, a.thr)):
+                raise OSError(f"cannot write image: {target}")
         sure = d.above(a.thr)
         print(f"{k + 1}/{len(paths)} {p.name}: {len(sure)} boxes at {a.thr}+ "
               f"({(time.time() - t0) / (k + 1):.1f} s per image)", flush=True)

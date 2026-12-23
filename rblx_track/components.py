@@ -48,6 +48,8 @@ class YoloDetector:
         self.model, self.imgsz, self.conf, self.half, self.device = YOLO(path), imgsz, conf, half, device
 
     def __call__(self, image):
+        if image is None or (isinstance(image, np.ndarray) and not image.size):
+            raise ValueError("YOLO needs a nonempty image")
         r = self.model.predict(image, imgsz=self.imgsz, conf=self.conf, quantize=16 if self.half else None,
                                device=self.device, verbose=False)[0]     # quantize=16: FP16 (half= is deprecated)
         return np.c_[r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()].astype(np.float32).reshape(-1, 5)
@@ -76,6 +78,7 @@ class EagleDetector:
         self.last = np.zeros((0, 5), np.float32)
 
     def reset(self):
+        self.last = np.zeros((0, 5), np.float32)
         if hasattr(self.det, "reset"):
             self.det.reset()
 
@@ -102,6 +105,7 @@ class YoloPlusEagle:
 
     def reset(self):
         self.eagle.reset()
+        self.last = self.last_yolo = np.zeros((0, 5), np.float32)
 
     def __call__(self, image):
         b = self.yolo(image)
@@ -138,16 +142,19 @@ class GpuYoloDetector:
         raw = Path(path).read_bytes()
         n = struct.unpack("<i", raw[:4])[0]                     # Ultralytics engines start with a metadata block
         self.engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(raw[4 + n:])
+        if self.engine is None:
+            raise RuntimeError("cannot load TensorRT engine, rebuild it for this GPU and TensorRT version")
         self.ctx = self.engine.create_execution_context()
         _, _, self.h, self.w = self.engine.get_tensor_shape("images")
-        assert (self.h, self.w) == tuple(imgsz), f"engine is {self.h}x{self.w}, config says {imgsz}"
+        if (self.h, self.w) != tuple(imgsz):
+            raise ValueError(f"engine is {self.h}x{self.w}, config says {imgsz}")
         self.x = torch.empty(tuple(self.engine.get_tensor_shape("images")), device=device)
         self.o = torch.empty(tuple(self.engine.get_tensor_shape("output0")), device=device)
         self.ctx.set_tensor_address("images", self.x.data_ptr())
         self.ctx.set_tensor_address("output0", self.o.data_ptr())
         if self.o.dim() != 3 or self.o.shape[1] != 5:
             raise ValueError(f"engine output is {tuple(self.o.shape)}; expected (1, 5, anchors) from a one-class YOLO "
-                             "exported with end2end=False (NMS is done here)")
+                             "exported with external NMS")
         self.conf, self.iou, self.max_det, self.device = conf, iou, max_det, device
         self.shared = (None, None)       # (the image object, its GPU tensor 1x3xHxW RGB 0..1)
 
@@ -167,7 +174,8 @@ class GpuYoloDetector:
                                                                   align_corners=False)
             self.x.fill_(114 / 255)
             self.x[:, :, top:top + nh, left:left + nw] = small
-            self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+            if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+                raise RuntimeError("TensorRT execution failed")
             o = self.o[0]                                       # 5 x anchors: centre x, y, width, height, score
             o = o[:, o[4] > self.conf]
             if not o.shape[1]:
@@ -331,6 +339,8 @@ class TrtReID(FastReID):
             onnx2engine(str(onnx_file), str(eng), quantize=16, dynamic=True, shape=(16, 3, 224, 224))
         self.trt = trt
         self.engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(eng.read_bytes())
+        if self.engine is None:
+            raise RuntimeError("cannot load TensorRT engine, rebuild it for this GPU and TensorRT version")
         self.ctx = self.engine.create_execution_context()
         names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)]
         self.inp = next(n for n in names if self.engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT)
@@ -347,12 +357,14 @@ class TrtReID(FastReID):
         for k in range(0, n, 16):
             xb = x[k:k + 16].contiguous()
             xb = xb.half() if self.in_half else xb.float()
-            self.ctx.set_input_shape(self.inp, tuple(xb.shape))
+            if not self.ctx.set_input_shape(self.inp, tuple(xb.shape)):
+                raise RuntimeError("TensorRT rejected input shape")
             o = torch.empty((xb.shape[0], 512), dtype=torch.float16 if self.out_half else torch.float32, device=x.device)
             self.ctx.set_tensor_address(self.inp, xb.data_ptr())
             self.ctx.set_tensor_address(self.outn, o.data_ptr())
             cur = torch.cuda.current_stream()
-            self.ctx.execute_async_v3(cur.cuda_stream)
+            if not self.ctx.execute_async_v3(cur.cuda_stream):
+                raise RuntimeError("TensorRT execution failed")
             outs.append(o.float())
         e = torch.cat(outs)
         return torch.nn.functional.normalize(e, dim=1)
@@ -376,6 +388,8 @@ class DinoLooks:
                 self._build_engine(net, engine)
             import tensorrt as trt
             self.engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(engine.read_bytes())
+            if self.engine is None:
+                raise RuntimeError("cannot load TensorRT engine, rebuild it for this GPU and TensorRT version")
             self.ctx = self.engine.create_execution_context()
             names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)]
             self.inp = next(n for n in names if self.engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT)
@@ -433,11 +447,13 @@ class DinoLooks:
     def _run(self, x):
         import torch
         x = (x.half() if self.in_half else x.float()).contiguous()
-        self.ctx.set_input_shape(self.inp, tuple(x.shape))
+        if not self.ctx.set_input_shape(self.inp, tuple(x.shape)):
+            raise RuntimeError("TensorRT rejected input shape")
         o = torch.empty((x.shape[0], 512), dtype=torch.float16 if self.out_half else torch.float32, device=x.device)
         self.ctx.set_tensor_address(self.inp, x.data_ptr())
         self.ctx.set_tensor_address(self.outn, o.data_ptr())
-        self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+            raise RuntimeError("TensorRT execution failed")
         return torch.nn.functional.normalize(o.float(), dim=1)
 
     def __call__(self, image, xyxy):

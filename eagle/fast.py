@@ -16,14 +16,13 @@ import shutil
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from .fusion import wbf
-from .pipeline import ROOT, Detections, MaxDetector, _resolve
-from .views import EDGE_TOL, crop_region, flip_region, grid_regions, parse_view, predict_regions, unflip
+from .pipeline import _read_image, ROOT, Detections, MaxDetector, _resolve
+from .views import EDGE_TOL, crop_region, flip_region, grid_regions, parse_view, unflip
 
 MIN_CONF = 0.001
 MEAN = (0.485, 0.456, 0.406)
@@ -103,6 +102,8 @@ class TrtRfdetr:
                 print(f"[eagle] building {path.name} (about a minute)", flush=True)
                 build_engine(self.weights, size, B, path)
             eng = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(path.read_bytes())
+            if eng is None:
+                raise RuntimeError(f"cannot load {path}, rebuild it for this GPU and TensorRT version")
             ctx = eng.create_execution_context()
             names = [eng.get_tensor_name(i) for i in range(eng.num_io_tensors)]
             inp = [n for n in names if eng.get_tensor_mode(n) == trt.TensorIOMode.INPUT][0]
@@ -121,8 +122,10 @@ class TrtRfdetr:
     def run(self, size, n):
         """Runs the engine on the first n images of its input buffer; returns (boxes cxcywh 0..1, logits) views."""
         e = self.engine(size)
-        e["ctx"].set_input_shape(e["inp"], (n, 3, size, size))
-        e["ctx"].execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        if not e["ctx"].set_input_shape(e["inp"], (n, 3, size, size)):
+            raise RuntimeError(f"TensorRT rejected batch {n} at size {size}")
+        if not e["ctx"].execute_async_v3(torch.cuda.current_stream().cuda_stream):
+            raise RuntimeError("TensorRT execution failed")
         return e["boxes"][:n], e["logits"][:n]
 
 
@@ -344,7 +347,7 @@ class FastDetector(MaxDetector):
     @torch.inference_mode()
     def predict(self, image, return_debug=False):
         """image: path or BGR array. Returns Detections like MaxDetector.predict; self.times holds the stage times."""
-        img = cv2.imread(str(image), cv2.IMREAD_COLOR) if isinstance(image, (str, Path)) else image
+        img = _read_image(image)
         h, w = img.shape[:2]
         s1 = self.cfg["stage1"]
         t0 = time.perf_counter()

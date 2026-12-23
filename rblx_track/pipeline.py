@@ -73,6 +73,9 @@ class TrackerPipeline:
 
     def reset(self):
         self.tracker.reset()
+        if hasattr(self.detector, "reset"):
+            self.detector.reset()
+        self._prev = np.zeros((0, 5), np.float32)
         if self.camera is not None:
             self.camera.reset()
         self.step = 0
@@ -110,20 +113,30 @@ class TrackerPipeline:
     def run_video(self, path, start_s=0.0, end_s=None, video_fps=None):
         """yields (Tracks, image) for a video file; frames are taken at about the tracker rate (every round(video fps /
         fps)th) and stamped with their real time in the video (seconds since start_s)"""
+        if not np.isfinite(self.fps) or self.fps <= 0:
+            raise ValueError("tracker fps must be positive and finite")
+        if video_fps is not None and (not np.isfinite(video_fps) or video_fps <= 0):
+            raise ValueError("video_fps must be positive and finite")
+        if not np.isfinite(start_s) or start_s < 0 or (
+                end_s is not None and (not np.isfinite(end_s) or end_s < start_s)):
+            raise ValueError("expected finite times with 0 <= start_s <= end_s")
         cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            raise FileNotFoundError(f"cannot open video: {path}")
-        vfps = video_fps or cap.get(cv2.CAP_PROP_FPS) or 30.0
-        every = max(1, round(vfps / self.fps))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_s * vfps))
-        n = n0 = int(start_s * vfps)
-        last = int(end_s * vfps) if end_s else None
         try:
+            if not cap.isOpened():
+                raise FileNotFoundError(f"cannot open video: {path}")
+            vfps = video_fps or cap.get(cv2.CAP_PROP_FPS)
+            if not np.isfinite(vfps) or vfps <= 0:
+                vfps = 30.0
+            every = max(1, round(vfps / self.fps))
+            n = n0 = int(start_s * vfps)
+            if n0 and not cap.set(cv2.CAP_PROP_POS_FRAMES, n0):
+                raise OSError(f"cannot seek to frame {n0}: {path}")
+            last = int(end_s * vfps) if end_s is not None else None
             while last is None or n < last:
                 if not cap.grab():
                     break
                 n += 1
-                if (n - 1) % every:
+                if (n - 1 - n0) % every:
                     continue
                 ok, img = cap.retrieve()
                 if not ok:
@@ -136,7 +149,7 @@ class TrackerPipeline:
 
     def speed(self):
         n = max(self.timing["frames"], 1)
-        return {k: round(v / n * 1000, 1) for k, v in self.timing.items() if k != "frames"} | {"frames": n}
+        return {k: round(v / n * 1000, 1) for k, v in self.timing.items() if k != "frames"} | {"frames": self.timing["frames"]}
 
 
 def colour_of(i):

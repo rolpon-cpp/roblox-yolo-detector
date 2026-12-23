@@ -18,14 +18,23 @@ import numpy as np
 
 
 def _reader(video, start_frame, end_frame, every, q, stop, bgra=False):
-    import cv2
-    cap = cv2.VideoCapture(str(video))
-    if not cap.isOpened():
-        q.put(FileNotFoundError(f"cannot open video: {video}"))
-        return
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_frame))
-    n = int(start_frame)
+    def send(item):
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    cap = None
     try:
+        import cv2
+        cap = cv2.VideoCapture(str(video))
+        if not cap.isOpened():
+            raise FileNotFoundError(f"cannot open video: {video}")
+        n = int(start_frame)
+        if n and not cap.set(cv2.CAP_PROP_POS_FRAMES, n):
+            raise OSError(f"cannot seek to frame {n}: {video}")
         while n < end_frame and not stop.is_set():
             if not cap.grab():
                 break
@@ -37,10 +46,14 @@ def _reader(video, start_frame, end_frame, every, q, stop, bgra=False):
                 break
             if bgra:                         # as a screen capture delivers frames
                 img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
-            q.put((n - 1, img))
+            send((n - 1, img))
+    except Exception as exc:
+        send(exc)
+    else:
+        send(None)
     finally:
-        cap.release()
-        q.put(None)
+        if cap is not None:
+            cap.release()
 
 
 def _rows(items):
@@ -51,6 +64,9 @@ def _rows(items):
 def run_clip(config, video, start_frame, end_frame, video_fps, rate=None, paced=False, sync=False, camera=None,
              matcher=None, bgra=False, **overrides):
     from .pipeline import FastPipeline
+    if not np.isfinite(video_fps) or video_fps <= 0 or (
+            rate is not None and (not np.isfinite(rate) or rate <= 0)):
+        raise ValueError("video_fps and rate must be positive and finite")
     rate = float(rate or min(video_fps, 120.0))
     every = max(1, int(round(video_fps / rate)))
     rate = video_fps / every
@@ -129,4 +145,5 @@ def run_clip(config, video, start_frame, end_frame, video_fps, rate=None, paced=
         return out
     finally:
         stop.set()
+        th.join(timeout=1)
         pipe.close()

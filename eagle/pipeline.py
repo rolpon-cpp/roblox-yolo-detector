@@ -63,6 +63,17 @@ class Detections:
         return im
 
 
+def _read_image(image):
+    if isinstance(image, (str, Path)):
+        img = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"cannot decode image: {image}")
+        return img
+    if not isinstance(image, np.ndarray) or not image.size or image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("expected a nonempty H x W x 3 BGR image")
+    return image
+
+
 def _resolve(p, root):
     p = Path(p)
     return p if p.is_absolute() else Path(root) / p
@@ -180,7 +191,7 @@ class MaxDetector:
     # ---- full pipeline -------------------------------------------------------------------------------------------
     def predict(self, image, return_debug=False):
         """image: path or BGR array. Returns Detections (all boxes down to low confidence, sorted high to low)."""
-        img = cv2.imread(str(image), cv2.IMREAD_COLOR) if isinstance(image, (str, Path)) else image
+        img = _read_image(image)
         h, w = img.shape[:2]
         s1 = self.cfg["stage1"]
         mems = self.stage1_members(self.stage1_views(img))

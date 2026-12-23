@@ -154,6 +154,8 @@ def detect(image, _s={}):    # image: HxWx3 BGR or HxWx4 BGRA uint8, 16:9 -> (N,
     if not _s:   # first call only: load the engine, bind GPU buffers, create the tracker
         raw = ENGINE.read_bytes()
         eng = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(raw[4 + struct.unpack("<i", raw[:4])[0]:])
+        if eng is None:
+            raise RuntimeError("cannot load the TensorRT engine, rebuild it for this GPU")
         global engH, engW
         _, _, engH, engW = eng.get_tensor_shape("images")
         print(engW, engH)
@@ -161,7 +163,7 @@ def detect(image, _s={}):    # image: HxWx3 BGR or HxWx4 BGRA uint8, 16:9 -> (N,
         _s["x"], _s["o"] = (torch.zeros(tuple(eng.get_tensor_shape(n)), device="cuda") for n in ("images", "output0"))
         _s["ctx"].set_tensor_address("images", _s["x"].data_ptr())
         _s["ctx"].set_tensor_address("output0", _s["o"].data_ptr())
-        if _s["o"].dim() != 3 or _s["o"].shape[1] != 5:   # one class, end2end=False export (NMS is done below)
+        if _s["o"].dim() != 3 or _s["o"].shape[1] != 5:   # one class, NMS is done below
             raise ValueError(f"engine output is {tuple(_s['o'].shape)}; expected (1, 5, anchors)")
         _s["trk"] = BYTETracker(SimpleNamespace(track_high_thresh=CONF, track_low_thresh=0.1, new_track_thresh=CONF,
                                                 track_buffer=60, match_thresh=0.8, fuse_score=True))
@@ -169,7 +171,8 @@ def detect(image, _s={}):    # image: HxWx3 BGR or HxWx4 BGRA uint8, 16:9 -> (N,
     h, w = image.shape[:2]
     x = torch.from_numpy(image).cuda(non_blocking=True)[..., [2, 1, 0]].permute(2, 0, 1)[None].float().div_(255)
     _s["x"].copy_(F.interpolate(x, size=(engH, engW), mode="bilinear", antialias=False))     # GPU resize
-    _s["ctx"].execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    if not _s["ctx"].execute_async_v3(torch.cuda.current_stream().cuda_stream):
+        raise RuntimeError("TensorRT execution failed")
     o = _s["o"][0]; k = o[4] > 0.1          # keep low scores: ByteTrack uses them to hold tracks
     cx, cy, bw, bh, sc = o[0][k], o[1][k], o[2][k], o[3][k], o[4][k]
     b = torch.stack([cx - bw/2, cy - bh/2, cx + bw/2, cy + bh/2], 1)
@@ -193,7 +196,12 @@ def yolo_track():
             continue
         new_frame.clear()
         t0 = time.time()
-        results = detect(latest_frame)
+        try:
+            results = detect(latest_frame)
+        except Exception:
+            rects = []
+            running = False
+            raise
         # a track is drawn once it has reached SHOW_CONF; after that ByteTrack's low-score matches keep it on screen
         for *_, tid, conf in results:
             best[int(tid)] = max(best.get(int(tid), 0.0), float(conf))

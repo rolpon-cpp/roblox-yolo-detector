@@ -20,7 +20,7 @@ letterbox and resize arithmetic, the same crop sampling as torchvision's roi_ali
     looks = fe.looks()                      # ... (N, 512), collected later (or at once)
 
 Swapping a model: build its engine with the same inputs and outputs and pass the path (detector: "images" 1x3xHxW ->
-"output0" 1x5xA from a one-class YOLO exported with end2end=False; appearance and look: "images" Nx3xhxw -> Nx512)."""
+"output0" 1x5xA from a one-class YOLO exported with external NMS; appearance and look: "images" Nx3xhxw -> Nx512)."""
 from __future__ import annotations
 
 import struct
@@ -285,7 +285,7 @@ class GpuFrontend:
         oshape = tuple(self.e_det.get_tensor_shape("output0"))
         if len(oshape) != 3 or oshape[1] != 5:
             raise ValueError(f"detector engine output is {oshape}; expected (1, 5, anchors) from a one-class YOLO "
-                             "exported with end2end=False")
+                             "exported with external NMS")
         self.conf, self.iou, self.max_det = conf, np.float32(iou), max_det
         self.reid_size, self.look_size = tuple(reid_size), tuple(look_size)
         self.buckets, self.look_buckets = tuple(sorted(buckets)), tuple(sorted(look_buckets))
@@ -542,16 +542,19 @@ class FrameSlots:
     def write(self, frame, t):
         fe = self.fe
         with self.lock:
-            bufs = fe.h_frames if fe.shape == frame.shape else None
+            # During a resize the announced shape can change before the buffers are replaced.
+            bufs = getattr(fe, "h_frames", None)
+            if bufs and bufs[0][0].shape != frame.shape:
+                bufs = None
             busy = {self.in_use, self.latest[0] if self.latest is not None and isinstance(self.latest[0], int) else -1}
-        if bufs is None:
-            item = (frame.copy(), t)
+        if not bufs:
+            item = (frame.copy(), t, None)
         else:
             k = next(i for i in range(len(bufs)) if i not in busy)
             np.copyto(bufs[k][0], frame)     # `bufs` keeps the buffers alive even if the front end is set up anew
-            item = (k, t)
+            item = (k, t, bufs)
         with self.lock:
-            if bufs is not None and fe.h_frames is not bufs:
+            if item[2] is not None and fe.h_frames is not bufs:
                 return                       # the front end was set up for another size meanwhile: drop this frame
             self.latest = item
             self.written += 1
@@ -560,11 +563,13 @@ class FrameSlots:
         with self.lock:
             if self.latest is None:
                 return None
-            k, t = self.latest
+            k, t, bufs = self.latest
             self.latest = None
+            if bufs is not None and self.fe.h_frames is not bufs:
+                return None                  # written just before the front end was set up for another size
             self.taken += 1
             if isinstance(k, int):
                 self.in_use = k
-                return self.fe.h_frames[k][0], t
+                return bufs[k][0], t
             self.in_use = -1
             return k, t

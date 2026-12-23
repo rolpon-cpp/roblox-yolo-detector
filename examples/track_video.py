@@ -43,6 +43,12 @@ def screen_frames(monitor, capture="dxcam"):
     box = {"img": None, "n": 0, "stop": False}
 
     def grab():
+        try:
+            capture_loop()
+        except Exception as exc:
+            box["error"] = exc
+
+    def capture_loop():
         with mss.mss() as sct:
             mon = sct.monitors[monitor]
             while not box["stop"]:
@@ -54,6 +60,8 @@ def screen_frames(monitor, capture="dxcam"):
     try:
         while True:
             while box["n"] == seen:
+                if "error" in box:
+                    raise RuntimeError("monitor capture failed") from box["error"]
                 time.sleep(0.001)
             seen = box["n"]
             yield box["img"]
@@ -70,10 +78,21 @@ class Writer:
         import threading
         self.q, self.path, self.fps, self.scale, self.w = queue.Queue(maxsize=64), path, fps, scale, None
         self.written = 0
+        self.error = None
         self.t = threading.Thread(target=self.run, daemon=True)
         self.t.start()
 
     def run(self):
+        try:
+            try:
+                self._write_frames()
+            finally:
+                if self.w is not None:
+                    self.w.release()
+        except Exception as exc:
+            self.error = exc
+
+    def _write_frames(self):
         while True:
             item = self.q.get()
             if item is None:
@@ -87,18 +106,38 @@ class Writer:
                 vis = cv2.resize(vis, (int(vis.shape[1] * self.scale), int(vis.shape[0] * self.scale)))
             if self.w is None:
                 self.w = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (vis.shape[1], vis.shape[0]))
+                if not self.w.isOpened():
+                    raise OSError(f"cannot open output video: {self.path}")
+                self.size = vis.shape[:2]
+            elif vis.shape[:2] != self.size:
+                raise ValueError("output frame size changed during recording")
             for _ in range(copies):
                 self.w.write(vis)
             self.written += copies
-        if self.w is not None:
-            self.w.release()
 
     def put(self, img, tracks, t=None):
-        self.q.put((img, tracks, t))
+        self._enqueue((img, tracks, t))
+
+    def _enqueue(self, item):
+        import queue
+        while self.t.is_alive():
+            try:
+                self.q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+        self._check()
+        raise RuntimeError("video writer has stopped")
+
+    def _check(self):
+        if self.error is not None:
+            raise RuntimeError(f"video writer failed: {self.error}") from self.error
 
     def close(self):
-        self.q.put(None)
+        if self.t.is_alive():
+            self._enqueue(None)
         self.t.join()
+        self._check()
 
 
 def main():
@@ -119,6 +158,11 @@ def main():
                     help="frame rate of the drawn video (default 30; screen frames are repeated or skipped to match "
                          "real time, so it plays at real speed)")
     a = ap.parse_args()
+    if a.out and a.source != "screen" and Path(a.source).resolve() == Path(a.out).resolve():
+        ap.error("input and output video must differ")
+    if not np.isfinite(a.out_scale) or a.out_scale <= 0 or (
+            a.write_fps is not None and (not np.isfinite(a.write_fps) or a.write_fps <= 0)):
+        ap.error("output scale and frame rate must be positive and finite")
     if a.tracker is None:
         a.tracker = "starfish_plus_fast" if a.source == "screen" else "starfish_plus"
 
@@ -126,7 +170,7 @@ def main():
     if a.source == "screen" and not a.out and hasattr(pipe.tracker, "history_s"):
         pipe.tracker.history_s = 60.0        # nothing is relabelled at the end: keep memory flat in long sessions
     writer = Writer(a.out, a.write_fps or pipe.fps, a.out_scale) if a.out else None
-    live_rows, t0 = [], time.time()
+    live_rows, count, t0 = [], 0, time.time()
     if a.source == "screen":
         def screen_src():
             ts, k = time.perf_counter(), 0
@@ -141,8 +185,9 @@ def main():
         src = ((tr, im, None) for tr, im in pipe.run_video(a.source, a.start, a.end))
     try:
         for n, (tracks, img, t_real) in enumerate(src):
-            live_rows.append(tracks.to_row())
+            count += 1
             if writer is not None:
+                live_rows.append(tracks.to_row())
                 writer.put(img, tracks, t_real)
             if a.show:
                 vis = draw(img, tracks)
@@ -157,9 +202,12 @@ def main():
         pass
     finally:
         el = time.time() - t0
-        if writer is not None:
-            writer.close()
-        cv2.destroyAllWindows()
+        try:
+            if writer is not None:
+                writer.close()
+        finally:
+            src.close()
+            cv2.destroyAllWindows()
     if a.out:
         base = Path(a.out).with_suffix("")
         Path(f"{base}.live.jsonl").write_text("\n".join(json.dumps(r) for r in live_rows) + "\n", encoding="utf-8")
@@ -167,7 +215,7 @@ def main():
             pipe.tracker.finish()
         final = [t.to_row() for t in pipe.tracker.history(a.delay)]
         Path(f"{base}.final.jsonl").write_text("\n".join(json.dumps(r) for r in final) + "\n", encoding="utf-8")
-    print(f"speed (ms per frame): {pipe.speed()}; {len(live_rows)} frames in {el:.0f} s ({len(live_rows) / max(el, 1e-9):.1f} per second)")
+    print(f"speed (ms per frame): {pipe.speed()}; {count} frames in {el:.0f} s ({count / max(el, 1e-9):.1f} per second)")
 
 
 if __name__ == "__main__":

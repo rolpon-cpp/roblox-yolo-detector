@@ -324,6 +324,8 @@ def main():
 
     MAX_VISION_FPS = max(1, arg("--fps", MAX_VISION_FPS, int))
     OVERLAY_FPS = arg("--overlay-fps", OVERLAY_FPS, int)
+    if OVERLAY_FPS <= 0:
+        raise SystemExit("--overlay-fps must be positive")
     SMOOTH = arg("--smooth", SMOOTH * 1000, float) / 1000
     DISPLAY_DELAY = arg("--delay", DISPLAY_DELAY * 1000, float) / 1000
     EXE_NAME = arg("--exe", EXE_NAME)

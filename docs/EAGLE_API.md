@@ -183,7 +183,8 @@ A `FastDetector` for the frames of one video, given in order:
 
 - `predict_video(source, fps=10.0, start=0.0, end=None)`: opens a video file (anything `cv2.VideoCapture` opens) and
   yields `(frame number, time in seconds, Detections)`.
-  - It takes about `fps` frames per second; `fps=None` takes every frame.
+  - Use a positive finite `fps` or `None` for every frame. The fallback for missing or invalid source rate metadata is 30 fps. Start and end times are nonnegative seconds. A frame at exactly `end` is included.
+  - An unreadable image, a failed seek or a failed TensorRT operation raises an exception. For folder prediction, use distinct filename stems so two inputs cannot write the same label file.
   - `start` and `end` are in seconds.
   - It calls `reset()` itself.
   - `key_every` counts the frames it takes, so `fps=10` with `key_every=10` gives one full pass per second.

@@ -26,7 +26,7 @@ import time
 
 import numpy as np
 
-from ..core import FrameInput, Tracks, load_config
+from ..core import Tracks, load_config
 from .camera import make_camera
 from .gpu import GpuFrontend
 

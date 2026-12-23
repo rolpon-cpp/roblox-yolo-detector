@@ -17,7 +17,6 @@
 #         print(n, t, len(d.above(0.4)))
 
 import time
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -25,7 +24,7 @@ import torch
 
 from .fast import FastDetector, Frame
 from .fusion import wbf
-from .pipeline import Detections
+from .pipeline import Detections, _read_image
 from .views import parse_view
 
 
@@ -46,7 +45,7 @@ class VideoDetector(FastDetector):
         self.last_key = False
 
     def predict(self, image, return_debug=False):
-        img = cv2.imread(str(image), cv2.IMREAD_COLOR) if isinstance(image, (str, Path)) else image
+        img = _read_image(image)
         key = (self.prev is None or self.prev[2] != img.shape[:2]
                or (self.key_every > 0 and self.n % self.key_every == 0))
         det = super().predict(img) if key else self._light(img)
@@ -60,19 +59,25 @@ class VideoDetector(FastDetector):
         Detections) for frames sampled at about `fps` per second (None = every frame), from `start` to `end`
         seconds. Calls reset() first. key_every counts the sampled frames, so fps=10 with key_every=10 gives a full
         pass once per second."""
+        if fps is not None and (not np.isfinite(fps) or fps <= 0):
+            raise ValueError("fps must be positive and finite, or None")
+        if not np.isfinite(start) or start < 0 or (
+                end is not None and (not np.isfinite(end) or end < start)):
+            raise ValueError("expected finite times with 0 <= start <= end")
         cap = cv2.VideoCapture(str(source))
-        if not cap.isOpened():
-            raise FileNotFoundError(f"cannot open video {source}")
-        vfps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        step = 1 if not fps else max(1, round(vfps / fps))
-        n = 0
-        if start:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(start * vfps)))
-            n = int(round(start * vfps))
-        self.reset()
         try:
+            if not cap.isOpened():
+                raise FileNotFoundError(f"cannot open video {source}")
+            vfps = cap.get(cv2.CAP_PROP_FPS)
+            if not np.isfinite(vfps) or vfps <= 0:
+                vfps = 30.0
+            step = 1 if fps is None else max(1, round(vfps / fps))
+            n = first = int(round(start * vfps))
+            if n and not cap.set(cv2.CAP_PROP_POS_FRAMES, n):
+                raise OSError(f"cannot seek to frame {n}: {source}")
+            self.reset()
             while end is None or n / vfps <= end:
-                if (n - int(round(start * vfps))) % step:
+                if (n - first) % step:
                     if not cap.grab():
                         break
                 else:

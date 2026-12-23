@@ -57,6 +57,8 @@ Try the detectors without installing anything: drop a screenshot into the [onlin
 
 ## 📄 Documentation
 
+[Start here with a fresh installation](docs/SETUP.md). The guide includes a CPU example using an included image, GPU setup, and checks for common failures.
+
 Installation and usage are below. For training, validation, prediction and export in depth, see the [Ultralytics Docs](https://docs.ultralytics.com/) and the [RF-DETR documentation](https://rfdetr.roboflow.com/).
 
 <details open>
@@ -72,10 +74,10 @@ cd roblox-yolo-detector
 pip install -r requirements.txt
 ```
 
-Giraffe and Eagle also need the [`rfdetr`](https://pypi.org/project/rfdetr/) package. Fast Eagle, the tracker and the real-time overlays need the [TensorRT](https://developer.nvidia.com/tensorrt) Python package that matches the CUDA version of your PyTorch build (for example `tensorrt-cu12` for CUDA 12), fast Eagle also needs `onnxconverter-common`, and the live tracker at 120 frames a second also needs [CuPy](https://cupy.dev/) for the same CUDA version:
+Giraffe and Eagle also need the [`rfdetr`](https://pypi.org/project/rfdetr/) package. Fast Eagle, the TensorRT tracker profiles and the real-time overlays need the [TensorRT](https://developer.nvidia.com/tensorrt) Python package that matches the CUDA version of your PyTorch build (for example `tensorrt-cu12` for CUDA 12), fast Eagle also needs `onnxconverter-common`, and the live tracker at 120 frames a second also needs [CuPy](https://cupy.dev/) for the same CUDA version:
 
 ```bash
-pip install rfdetr
+pip install rfdetr==1.11.2
 pip install tensorrt-cu12
 pip install onnxconverter-common
 pip install "cupy-cuda12x[ctk]"

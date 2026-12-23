@@ -251,8 +251,14 @@ Config options of `starfish_plus_120`: `identity` (the config whose tracker sett
 (null: BoT-SORT on every frame, which scored lower), `answer_wait_ms` (how long a matched frame waits for its own
 identity answer), `camera` (`{"kind": "corners"}` or the cheaper `{"kind": "grid"}`), and `engines`: add `detector`,
 `reid` or `look` with a path to a TensorRT engine to swap a model. The detector engine must take `images` 1x3xHxW and
-give `output0` 1x5xA (a one-class YOLO exported with `end2end=False`); the appearance and recognition engines take
+give `output0` 1x5xA (a one-class YOLO with external NMS using the pinned exporter defaults); the appearance and recognition engines take
 `images` Nx3xhxw and give Nx512.
+
+## Video timing and errors
+
+Call `pipe.reset()` between independent recordings. It clears prior detections, camera history and tracker state. Timing totals remain cumulative. The first sampled frame is `int(start_s * video_fps)` and has timestamp zero. Sampling continues from that frame with an integer stride. The end frame is exclusive. Pass positive finite rates and nonnegative times. If video metadata lacks a usable frame rate, the fallback is 30 fps. Supply `video_fps` to override it.
+
+An unreadable file or failed seek raises an exception. A monitor capture error or failed writer also stops the video example. Use a separate output filename and keep the recording dimensions fixed. The live window overlay can resize and drops stale buffers when dimensions change. Its `--overlay-fps` must be positive.
 
 ## Script
 
