@@ -298,19 +298,14 @@ There are four single models, from the fastest (Cheetah) to the most accurate (G
 - **Giraffe** is the most accurate single model, for about four to seven times Orca's time per frame.
 - **Eagle** adds about eight more points of mAP on top of Giraffe, but needs 0.24 to 0.8 s per frame as TensorRT engines (several seconds in PyTorch).
 
-<table align="center">
-<tr>
-<td align="center" width="20%"><img src="assets/cheetah.png" alt="Cheetah" width="150"/><br/><b>59.3</b><br/><sub>mAP50-95</sub><br/><sub>1.6 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/rabbit.png" alt="Rabbit" width="150"/><br/><b>61.9</b><br/><sub>mAP50-95</sub><br/><sub>1.5 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/orca.png" alt="Orca" width="150"/><br/><b>71.6</b><br/><sub>mAP50-95</sub><br/><sub>2.2 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/giraffe.png" alt="Giraffe" width="150"/><br/><b>72.7</b><br/><sub>mAP50-95</sub><br/><sub>9.3 ms per frame</sub></td>
-<td align="center" width="20%"><img src="assets/eagle.png" alt="Eagle" width="150"/><br/><b>81.2</b><br/><sub>mAP50-95</sub><br/><sub>0.24 to 0.8 s per frame</sub></td>
-</tr>
-</table>
+<picture>
+  <source media="(max-width: 640px)" srcset="assets/models-mobile.webp">
+  <img width="100%" src="assets/models.webp" alt="The five models with mAP50-95 on the test set and TensorRT time per frame: Cheetah 59.3, 1.6 ms. Rabbit 61.9, 1.5 ms. Orca (recommended) 71.6, 2.2 ms. Giraffe 72.7, 9.3 ms. Eagle 81.2, 240 to 810 ms. All numbers are listed as text below.">
+</picture>
 
-<p align="center"><sub>mAP50-95 on the held-out test set; time per frame on an RTX 5080 as TensorRT FP16 (Eagle: several engines, see below).</sub></p>
+<p align="center"><b>Get the models:</b> <a href="models/rblx-yolo-cheetah.pt">Cheetah</a> · <a href="models/rblx-yolo-rabbit.pt">Rabbit</a> · <a href="models/rblx-yolo-orca.pt">Orca</a> · <a href="models/rblx-rfdetr-giraffe.pth">Giraffe</a> · <a href="#eagle-details">Eagle</a></p>
 
-<details open><summary>Detection (Roblox test set)</summary>
+<details><summary>All numbers as text, and how they were measured</summary>
 
 See the [Detection Docs](https://docs.ultralytics.com/tasks/detect/) for usage examples. All five detect one class, `character`.
 
@@ -320,7 +315,7 @@ See the [Detection Docs](https://docs.ultralytics.com/tasks/detect/) for usage e
 | [Rabbit](models/rblx-yolo-rabbit.pt) | [YOLO26n](https://docs.ultralytics.com/models/yolo26/) | 1280 | 61.9 | 79.9 | 5.6 | 1.5 | 2.5 | 13.6 |
 | [Orca](models/rblx-yolo-orca.pt) | [YOLO26s](https://docs.ultralytics.com/models/yolo26/) | 1536 | 71.6 | 87.9 | 9.5 | 2.2 | 9.9 | 74.5 |
 | [Giraffe](models/rblx-rfdetr-giraffe.pth) | [RF-DETR Small](https://github.com/roboflow/rf-detr) | 1536 | 72.7 | 90.0 | 62.4 | 9.3 | 34.9 | 431.4 |
-| [Eagle](#eagle-details) | Ensemble: 4 RF-DETR and 1 YOLO26s | 1408 to 2304 | 81.2 | 92.1 | 5,739 (2,772 with `half=True`) | not exported | not applicable | not applicable |
+| [Eagle](#eagle-details) | Ensemble: 4 RF-DETR and 1 YOLO26s | 1408 to 2304 | 81.2 | 92.1 | 5,739 (2,772 with `half=True`) | 240 to 810 ([Fast Eagle](#eagle-details)) | not applicable | not applicable |
 
 - **mAP<sup>test</sup>** values are single-model, single-scale results on a held-out test set of 200 screenshots at 2560x1440, with 506 labeled characters and 32 images without characters. No test images, and no training images of the same scenes, were used in training. See [YOLO Performance Metrics](https://docs.ultralytics.com/guides/yolo-performance-metrics/) for what the metrics mean.
 - YOLO scores come from [`yolo val`](https://docs.ultralytics.com/modes/val/) at each model's input size, for example `yolo val model=models/rblx-yolo-orca.pt data=test.yaml`. `yolo val` cannot load RF-DETR, so Giraffe's predictions were scored with the same matching code; on Orca this method reads within 0.1 of `yolo val`. The [public test set](https://universe.roboflow.com/rolpon/roblox-public-200img-set) holds 199 of the 200 images, so a rerun differs slightly.
