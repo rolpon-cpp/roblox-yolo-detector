@@ -31,7 +31,7 @@ Roblox YOLO finds and follows [Roblox](https://www.roblox.com/) characters in sc
 Every model predicts one class, `character`: player avatars, NPCs, custom rigs and dead characters. The training data covers gameplay from several hundred Roblox games. The YOLO models run in [PyTorch](https://pytorch.org/) or as [ONNX](https://onnx.ai/) and [NVIDIA TensorRT](https://developer.nvidia.com/tensorrt) exports.
 
 <p align="center">
-  <img width="100%" src="assets/tracking-demo.webp" alt="Starfish+ tracking three custom avatars that move, overlap and come back, each keeping its ID">
+  <img width="100%" src="assets/starfish-demo.webp" alt="Starfish+ tracking three custom avatars that move, overlap and come back, each keeping its ID">
   <br><sub>Starfish+ on a held-out recording: each character keeps its ID while they cross, overlap and leave the view.</sub>
 </p>
 
@@ -42,8 +42,8 @@ Every model predicts one class, `character`: player avatars, NPCs, custom rigs a
 Try the detectors without installing anything: drop a screenshot into the [online demo](https://huggingface.co/spaces/Rolpon/roblox-yolo-detector). It runs in your browser, so your image never leaves your computer.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/performance-dark.png">
-  <img width="100%" src="assets/performance.png" alt="mAP50-95 against time per frame for Cheetah, Rabbit, Orca, Giraffe and Eagle, with TensorRT FP16 and PyTorch FP32">
+  <source media="(max-width: 640px)" srcset="assets/performance-mobile.webp">
+  <img width="100%" src="assets/performance.webp" alt="mAP50-95 against time per frame for Cheetah, Rabbit, Orca, Giraffe and Eagle, with TensorRT FP16 and PyTorch FP32">
 </picture>
 
 **Contents:** [What you can build](#-what-you-can-build) · [Documentation](#-documentation) · [Models](#-models) · [Tracking](#-tracking) · [Training](#-training) · [Labeling specification](#-labeling-specification) · [Limitations](#-limitations) · [License](#-license)
@@ -287,8 +287,11 @@ TensorRT engines must be built on the GPU that will run them. Giraffe exports wi
 ## ✨ Models
 
 <p align="center">
-  <img width="100%" src="assets/detections.jpg" alt="Orca detections on nine test screenshots from different Roblox games">
-  <br><sub>Orca on held-out test screenshots: shooters, a crowded lobby, dark corridors, far-away players, unusual avatars and a busy UI.</sub>
+  <picture>
+    <source media="(max-width: 640px)" srcset="assets/detections-mobile.webp">
+    <img width="100%" src="assets/detections.webp" alt="Orca detections on nine test screenshots from different Roblox games">
+  </picture>
+  <br><sub>Orca on held-out test screenshots: shooters, a crowded lobby, dark corridors, far-away players, unusual avatars and a busy UI. Player names are blurred.</sub>
 </p>
 
 There are four single models, from the fastest (Cheetah) to the most accurate (Giraffe), plus Eagle, which combines five models for the best accuracy:
@@ -364,8 +367,8 @@ The settings are in [`eagle/config.json`](eagle/config.json) and the code is in 
 <details><summary>Accuracy by character size</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/size-ap-dark.png">
-  <img width="100%" src="assets/size-ap.png" alt="AP50-95 by character size for Cheetah, Rabbit, Orca, Giraffe and Eagle">
+  <source media="(max-width: 640px)" srcset="assets/size-ap-mobile.webp">
+  <img width="100%" src="assets/size-ap.webp" alt="AP50-95 by character size for Cheetah, Rabbit, Orca, Giraffe and Eagle">
 </picture>
 
 Size is the longest side of a character's bounding box at 1536 input. Values are AP50-95 (%), scored from `model.predict` output.
@@ -385,17 +388,20 @@ Of the single models, Orca finds small and mid-size characters best, and Giraffe
 
 <details><summary>The five models on one frame</summary>
 
-<img width="100%" src="assets/compare.jpg" alt="Cheetah, Rabbit, Orca, Giraffe and Eagle on the same test frame with far-away characters">
+<picture>
+  <source media="(max-width: 640px)" srcset="assets/compare-mobile.webp">
+  <img width="100%" src="assets/compare.webp" alt="Cheetah, Rabbit, Orca, Giraffe and Eagle on the same test frame with far-away characters">
+</picture>
 
-A held-out test frame with far-away characters, at confidence 0.4. The nano models miss some of the smallest players. Orca finds all nine, while Giraffe and Eagle each miss one of the tiniest, so a bigger model is not better on every single frame.
+A held-out test frame with far-away characters, at confidence 0.4. The nano models miss some of the smallest players. Orca finds all nine, while Giraffe and Eagle each miss a faint, see-through one, so a bigger model is not better on every single frame.
 
 </details>
 
 <details><summary>Accuracy at lower input sizes</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/input-size-dark.png">
-  <img width="100%" src="assets/input-size.png" alt="mAP50-95 at input widths from 640 to 1536 for the four models">
+  <source media="(max-width: 640px)" srcset="assets/input-size-mobile.webp">
+  <img width="100%" src="assets/input-size.webp" alt="mAP50-95 at input widths from 640 to 1536 for the four models">
 </picture>
 
 mAP50-95 (%) when the frame is shrunk to a smaller input, without retraining. Eagle is not included: it already runs each model at several fixed sizes. YOLO inputs are 16:9 (for example 1024x576); Giraffe's are square.
@@ -416,8 +422,8 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 **Starfish+** gives every character an ID and keeps it while they move, overlap, and leave the screen and come back. It needs no name tags and no setup per game. The code is the [`rblx_track`](rblx_track) package and its models are in [`models/tracking/`](models/tracking).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/tracking-dark.png">
-  <img width="100%" src="assets/tracking.png" alt="IDF1 of BoT-SORT with the Roblox appearance model and of Starfish+ with live and final labels on two sets of held-out recordings">
+  <source media="(max-width: 640px)" srcset="assets/tracking-mobile.webp">
+  <img width="100%" src="assets/tracking.webp" alt="IDF1 of BoT-SORT with the Roblox appearance model and of Starfish+ with live and final labels on two sets of held-out recordings">
 </picture>
 
 <details><summary>How it works</summary>
@@ -500,8 +506,8 @@ The tracker's appearance models were fine-tuned on avatar sequences rendered in 
 <details><summary>Dataset at a glance</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/dataset-dark.png">
-  <img width="100%" src="assets/dataset.png" alt="Character size distribution, where characters appear in the frame, and the average colour inside each labeled box">
+  <source media="(max-width: 640px)" srcset="assets/dataset-mobile.webp">
+  <img width="100%" src="assets/dataset.webp" alt="Character size distribution, where characters appear in the frame, and the average colour inside each labeled box">
 </picture>
 
 Most characters are 32 to 256 px tall at the model's input size, and they cluster in the middle of the screen, where third-person cameras put the player. About a quarter of all boxes are grayish on average: dark scenes, black outfits and gray maps.
@@ -563,7 +569,10 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 
 ## 🚧 Limitations
 
-<img width="100%" src="assets/failures.jpg" alt="Four Orca mistakes on test screenshots: a leaderboard statue boxed by mistake, and missed characters in the dark, in a vehicle and under 16 px">
+<picture>
+  <source media="(max-width: 640px)" srcset="assets/failures-mobile.webp">
+  <img width="100%" src="assets/failures.webp" alt="Four Orca mistakes on test screenshots: a leaderboard statue boxed by mistake, and missed characters in the dark, in a vehicle and under 16 px">
+</picture>
 
 **Detection**
 
