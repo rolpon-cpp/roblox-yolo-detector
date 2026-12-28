@@ -1,7 +1,7 @@
 <div align="center">
   <p>
     <a href="https://github.com/rolpon-cpp/roblox-yolo-detector">
-      <img width="100%" src="assets/roblox_yolo_bg.png" alt="Roblox YOLO banner"></a>
+      <img width="100%" src="assets/banner.png" alt="Roblox YOLO banner"></a>
   </p>
 
 <h1 align="center">Roblox YOLO</h1>
