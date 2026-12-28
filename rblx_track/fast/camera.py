@@ -93,7 +93,7 @@ class CornerCamera:
         if job is not None:
             job.result()
         self.prev = self.job = self.mask = None
-        self.used = 0
+        self.used = self.tried = 0
 
     def _mask(self, shape):
         if not self.hud_free:
@@ -108,7 +108,7 @@ class CornerCamera:
     def __call__(self, gray, scale=1.0):
         cv2 = self.cv2
         H = np.eye(2, 3)
-        self.used = 0
+        self.used = self.tried = 0
         if self.prev is not None and self.prev.shape != gray.shape:
             self.reset()
         if self.prev is not None:
@@ -116,6 +116,7 @@ class CornerCamera:
             if pts is not None and len(pts):
                 p1, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, gray, pts, None)
                 ok = st.ravel() == 1
+                self.tried = len(ok)
                 if int(ok.sum()) > 4:
                     M, inl = cv2.estimateAffinePartial2D(pts[ok], p1[ok], method=cv2.RANSAC)
                     if M is not None:
@@ -162,6 +163,16 @@ class OldCamera:
 
     def __call__(self, frame, scale=1.0):
         return self.cm(frame, self._none)
+
+
+def jumped(camera):
+    """did the picture jump to another view (a cut, spectating the next player, the camera going through a wall)? There were
+    points to follow, but hardly any of them agree on a movement: under 6% (ten cuts of a training video: 2 to 5%, a character
+    that flashes red when it is hit 36% and more). Not sure by itself: a flash over the whole picture does the same. Cuts
+    between similar pictures (8 to 22%) are missed. Only CornerCamera counts the points it looked for: with another camera
+    never."""
+    tried, used = getattr(camera, "tried", None), getattr(camera, "used", 0)
+    return tried is not None and bool(tried >= 30 and used < max(5, 0.06 * tried))
 
 
 class NoCamera:

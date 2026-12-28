@@ -42,7 +42,8 @@ def make_group_tracker(config="starfish_plus_fast", **overrides):
 
 
 class IdentityCore:
-    """update(step, t, rows, boxes, looks) -> labels of the tracks to show: (raw ids, ids, settled, id_conf).
+    """update(step, t, rows, boxes, looks) -> labels of the tracks to show: (raw ids, ids, settled, id_conf, raw ids of the
+    tracks that are left out on purpose: second boxes, faint ones). A track in none of the two waits for its ID.
     rows: (M, 8) x1 y1 x2 y2 raw_id score cls detection_index, as BoT-SORT returns them."""
 
     def __init__(self, config="starfish_plus_fast", **overrides):
@@ -54,8 +55,9 @@ class IdentityCore:
         out = self.tr.update(FrameInput(boxes=boxes, looks=looks, step=step, t=t))
         if not self.tr.history_s:
             self.steps.append(step)
+        away = set(self.tr.l1.rows[:, 4].astype(np.int64).tolist()) - set(out.raw.tolist()) - set(out.waiting[:, 5].astype(np.int64).tolist())
         return (np.asarray(out.raw, np.int64), np.asarray(out.ids, np.int64), np.asarray(out.settled, bool),
-                np.asarray(out.id_conf, np.float64))
+                np.asarray(out.id_conf, np.float64), np.array(sorted(away), np.int64))
 
     def stats(self):
         return dict(pieces=len(self.tr.T), regroup_ms=self.tr.last_update_s * 1000)

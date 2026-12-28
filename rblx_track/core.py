@@ -42,7 +42,9 @@ class Tracks:
     track id underneath (BoT-SORT's); settled: False while the identity may still change (a new track that the memory has
     not decided on yet); id_conf: probability that the shown identity is right (calibrated on the tuning clips when the
     tracker has a confidence model, else NaN); temp: True for an identical-avatar piece (twins.py) whose ID is only its
-    frame-to-frame track (not remembered; id >= TEMP_BASE, label "temp <n>")."""
+    frame-to-frame track (not remembered; id >= TEMP_BASE, label "temp <n>"); waiting: (K, 6) x1, y1, x2, y2, conf, raw of
+    tracks that are followed but have no ID yet: the tracker does not know who they are, or in live use the answer came a
+    step too late. Somebody is there, do not use it to tell who."""
     ids: np.ndarray
     boxes: np.ndarray
     conf: np.ndarray
@@ -52,8 +54,11 @@ class Tracks:
     t: float = 0.0
     id_conf: np.ndarray | None = None
     temp: np.ndarray | None = None
+    waiting: np.ndarray | None = None
 
     def __post_init__(self):
+        if self.waiting is None:
+            self.waiting = np.zeros((0, 6))
         if self.id_conf is None:
             self.id_conf = np.full(len(self.ids), np.nan)
         if self.temp is None:

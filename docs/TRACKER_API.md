@@ -21,8 +21,9 @@ A mode is a config file in `rblx_track/configs/`. Pass its name to `TrackerPipel
 
 ### What each mode does
 
-All four `starfish_plus` modes run the same tracker with the same settings. They differ only in the detector and in
-how the parts run on the GPU.
+The four modes below run the same tracker with the same settings. They differ only in the detector and in how the parts
+run on the GPU. `starfish_plus_120` builds on the same models and grouping and adds rules of its own, see
+[Live at 120 frames a second](#live-at-120-frames-a-second-rblx_trackfast).
 
 - **`starfish_plus`**: the reference version.
   - Orca (YOLO26s at 1536 px) finds the characters in every frame.
@@ -140,8 +141,9 @@ What every frame returns.
 | `id_conf` | float array (n,) | estimated chance that the shown ID is right (NaN for `botsort`) |
 | `temp` | bool array (n,) | an identical-avatar piece with a temporary ID (label "temp n"), not remembered |
 | `step`, `t` | int, float | frame number and time in seconds |
+| `waiting` | float array (k, 6) | x1, y1, x2, y2, confidence, raw track number of characters that are followed but have no ID yet. Filled by `FastPipeline`, else empty |
 
-- `len(tracks)` is the number of characters.
+- `len(tracks)` is the number of characters with an ID. Characters in `waiting` are not counted and not iterated.
 - Iterating gives one dict per character, with the keys `id`, `box`, `conf`, `raw`, `settled`, `id_conf`, `temp`
   and `label`.
 - `tracks.to_row()` gives a JSON-ready dict: `{"step", "t", "tracks": [[id, x1, y1, x2, y2, conf, id_conf], ...]}`.
@@ -180,6 +182,7 @@ The JSON files in `rblx_track/configs/`. Any key can also be overridden as a key
 | `history_s` | keep the per-frame output only this many seconds (long live runs without final labels). `None`: keep everything |
 | `decision`, `attach`, `attach_at` | the grouping method (`cc`) and early placement of new pieces (after 3 looks) |
 | `twins` | identical-avatar check; `{}` = on with defaults, `null` = off |
+| `exclusive` | one shown ID, one box, and steadier IDs; `null` (default) = off, `{}` = the basic rules. On in `starfish_plus_120`, see [below](#identity-and-matching-rules). Needs `decision` `cc` |
 | `pipeline` | the parts: `detector`, `encoder`, `camera_width`, `parallel`, `look_encoder` (below) |
 
 `pipeline.detector`:
@@ -210,8 +213,8 @@ Each part can be built and passed to `TrackerPipeline` yourself.
 
 ## Live at 120 frames a second (`rblx_track.fast`)
 
-`FastPipeline` runs the tracker of `starfish_plus_fast` (same models, same settings, same identity grouping) with code
-built for live frames. Use it instead of `TrackerPipeline` for screen capture and bots.
+`FastPipeline` runs the models and the identity grouping of `starfish_plus_fast` with code built for live frames, plus
+[rules](#identity-and-matching-rules) that keep the shown IDs unique and steadier. Use it instead of `TrackerPipeline` for screen capture and bots.
 
 ```python
 from rblx_track.fast import FastPipeline
@@ -222,7 +225,8 @@ tracks = pipe(frame, t=seconds)                      # BGR or BGRA uint8, frames
 pipe.close()                                         # stops the identity process
 ```
 
-`tracks` is a [`Tracks`](#tracks) object: `ids`, `boxes`, `conf`, `id_conf` and `settled` per character.
+`tracks` is a [`Tracks`](#tracks) object: `ids`, `boxes`, `conf`, `id_conf` and `settled` per character, and `waiting` for
+characters that have no ID yet.
 
 How it is fast:
 
@@ -253,6 +257,44 @@ identity answer), `camera` (`{"kind": "corners"}` or the cheaper `{"kind": "grid
 `reid` or `look` with a path to a TensorRT engine to swap a model. The detector engine must take `images` 1x3xHxW and
 give `output0` 1x5xA (a one-class YOLO with external NMS using the pinned exporter defaults); the appearance and recognition engines take
 `images` Nx3xhxw and give Nx512.
+
+### Identity and matching rules
+
+On in `starfish_plus_120`. The other modes do not use them.
+
+`identity_set` holds settings placed on top of the `identity` config, here `exclusive`:
+
+| Key of `exclusive` | Meaning |
+|---|---|
+| (always) | an ID is never on two boxes at once. Whoever showed it last keeps it, the other box goes on with its earlier ID or gets a temporary one. A second box on the same body is left out |
+| `soft` | characters seen together for more steps than this (10) are never the same player |
+| `nested` | a second box counts as lying on the same body when this share of the smaller one is covered (0.5) |
+| `hyst`, `seen` | how much a regrouping prefers the names given so far, and those now on screen |
+| `again` | compare a new character again at every further look, not only at the next regrouping |
+| `as_shown` | a regrouping starts from the IDs that were really on screen |
+| `own`, `own_rel` | a visible character keeps its ID unless the evidence for a change is better by `own` plus this share of its own evidence |
+| `give` | that no longer holds when somebody else in view fits the ID better by this much (log-odds), so that a wrong ID can go back |
+| `swap` | two players whose IDs got crossed are put right in one move |
+| `early` | evidence needed to show a known ID at the first, second and third look |
+
+Matching rules, each `null` = off:
+
+| Key | Meaning |
+|---|---|
+| `still` | learns which characters stay on the screen while the camera turns (the player's own) |
+| `alike` | a track does not go on with a detection that looks like somebody else |
+| `far` | finds characters again that moved further than their own box in one step |
+| `sway` | finds the common movement when the camera jerks |
+| `first` | a new track is reported at once when its detection has at least this confidence (0.5) |
+| `cut` | after a jump to another view, a track ends when the look differs by more than this (0.7). Needs the `corners` camera |
+| `keep_apart` | two characters covered by one box keep two boxes for up to a second; `{}` = on |
+
+For the earlier behaviour:
+
+```python
+pipe = FastPipeline("starfish_plus_120", still=None, alike=None, far=None, sway=None, first=None, cut=None,
+                    keep_apart=None, identity_overrides={"exclusive": None})
+```
 
 ## Video timing and errors
 

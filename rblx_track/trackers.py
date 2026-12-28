@@ -13,6 +13,7 @@ identity it got at the last update; a track that started since then shows its ow
 from __future__ import annotations
 
 import pickle
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -360,6 +361,25 @@ class MemoryTracker(BaseTracker):
         return out
 
 
+class Scores:
+    """the detector scores of one track as count and sum. They were kept as a list that grew
+    as long as the track was seen, and its mean was taken again at every step"""
+    __slots__ = ("n", "s")
+
+    def __init__(self):
+        self.n, self.s = 0, 0.0
+
+    def append(self, v):
+        self.n += 1
+        self.s += v
+
+    def __len__(self):
+        return self.n
+
+    def mean(self):
+        return self.s / self.n if self.n else float("nan")
+
+
 @register("groups")
 class GroupTracker(BaseTracker):
     """BoT-SORT for frame-to-frame tracking, then identities by grouping all track pieces
@@ -372,11 +392,35 @@ class GroupTracker(BaseTracker):
     "bias" plays its role). background=True (live use) regroups in a thread, so live labels depend on machine speed (the
     final labels of history() only slightly, through name carry-over)."""
     needs = ("embs", "warp", "looks")
+    # soft: tracks on screen together for more steps are never one character (groups_cc.PRM["soft"] counted the steps still
+    # in memory, here every step counts). nested: a second box of an ID is left out when this share of the smaller one is
+    # covered. hyst: how much a pair of tracks that had the same ID so far is preferred in the live regroupings (log-odds).
+    # seen: how much more the tracks on screen count when an ID is given to one of several groups. again: a new track that
+    # resembled nobody at its third look is compared again at every further look, not only at the next regrouping. hyst,
+    # seen and again were chosen on 15 labeled recordings the pair model never saw
+    # Off in here, on in the 120 fps config (starfish_plus_120): as_shown: a regrouping starts from the IDs that
+    # were on screen, and seen counts only for tracks that show an ID. own, own_rel, give, swap: see
+    # pairs.PairBank. early: evidence needed to give a known ID at the first, second, third look (a guess: it gives way to
+    # the owner who was missed for at most 10 steps)
+    EXCLUSIVE = dict(soft=10, nested=0.5, hyst=0.5, seen=5.0, again=True,
+                     as_shown=False, own=0.0, own_rel=0.0, give=None, swap=False, early=None)
 
     def __init__(self, pair_model, thr=0.1, botsort=None, fps=30, every=1.0, weak_filter=None, centre=True,
                  centre_min=20, detector_boxes=True, background=False, hide_undecided=True, memory_s=600.0,
                  max_tracks=300, max_samples=900, looks_from="looks", id_conf_model=None, decision="average",
-                 attach=False, attach_at=3, twins=None, history_s=None, forget_short=None, **cfg):
+                 attach=False, attach_at=3, twins=None, history_s=None, forget_short=None, exclusive=None, **cfg):
+        # exclusive: one shown ID, one box. When two
+        # tracks on screen have the same identity, the one that showed it last keeps it and the other goes on with its
+        # earlier ID or gets a temp number (or is left out when it is a second box on the same body). A new track is compared
+        # with everybody on screen, not only with those known at the last regrouping, and the regrouping remembers its
+        # pairs (pairs.py), so it takes a fifth of the time. Decision "cc" only. None/False: off (as before); a dict (may
+        # be empty) of EXCLUSIVE overrides: on.
+        ex = exclusive if isinstance(exclusive, dict) else ({} if exclusive else None)
+        if ex is not None and decision != "cc":
+            raise ValueError('"exclusive" needs decision "cc"')
+        if ex is not None and set(ex) - set(self.EXCLUSIVE):
+            raise ValueError(f"unknown exclusive settings {sorted(set(ex) - set(self.EXCLUSIVE))}")
+        self.excl = None if ex is None else dict(self.EXCLUSIVE, **ex)
         # forget_short: when more than max_tracks pieces are remembered, pieces shorter than min_s that ended more than
         # grace_s ago are forgotten first (oldest first), before the oldest-first rule. In long crowded scenes flickers
         # on background shapes otherwise push real characters out of memory. None/False: off; a dict of
@@ -410,6 +454,9 @@ class GroupTracker(BaseTracker):
         self.det_boxes, self.background, self.hide_undecided = detector_boxes, background, hide_undecided
         self.memory_s, self.max_tracks, self.max_samples = memory_s, int(max_tracks), int(max_samples)
         self._job = None
+        if self.excl is not None:
+            from . import pairs
+            pairs.warm_up()
         self.reset()
 
     def reset(self):
@@ -419,6 +466,7 @@ class GroupTracker(BaseTracker):
         self._job = None
         self.l1 = self._make_l1()
         self.T, self.conf, self.frozen = {}, {}, {}
+        self.old = deque()       # (time, track) of the forgotten tracks, for history_s
         self.esum, self.en = None, 0
         self.names, self.qual = {}, {}
         if self.decision == "cc":
@@ -434,9 +482,25 @@ class GroupTracker(BaseTracker):
         self._lock = threading.Lock()
         self._error = None       # an exception of the background regrouping, raised on the next update
         self.tried = {}          # attach: raw id -> look count at its attach attempt
+        self.fit = {}            # attach: raw id -> evidence of the provisional name it got
+        self.fresh = {}          # early: raw id -> (ID, when, evidence) of the tracks shown in their very first step
+        self.guess = set()       # early: tracks that got their ID at the first or second look, not yet looked at by a regrouping
         from . import twins as TW
         self.twin = TW.TwinFinder(**self.twin_cfg) if self.twin_cfg is not None else None
         self.twin_tried = set()  # twins: new pieces already checked against the known twin looks
+        self.near = self.bank = None
+        if self.excl is not None:
+            from . import pairs
+            ex = self.excl
+            self.near = pairs.Near()                     # who was on screen with whom
+            self.bank = pairs.PairBank(self.model, self.fps, ex["soft"], ex["hyst"], ex["seen"], ex["own"], ex["own_rel"],
+                                       ex["give"], ex["swap"])
+        self.touched = set()     # tracks seen since the last regrouping began
+        self.held = {}           # track -> (the ID it showed last, when)
+        self.n_shown = 0         # steps with something to show, the clock of self.held
+        self.lost = {}           # track -> the ID it had to leave to another box, until the next regrouping
+        self.lost_of = None      # the names (of one regrouping) self.lost belongs to
+        self.counts = dict(other=0, dropped=0)   # live view: boxes shown with another ID than theirs, second boxes left out
 
     def _make_l1(self):
         """the frame-to-frame layer; rblx_track.fast overrides it to feed in matches made elsewhere"""
@@ -445,8 +509,149 @@ class GroupTracker(BaseTracker):
     def _weak(self, tid):
         if not self.weak:
             return False
-        c = self.conf.get(tid, [])
-        return len(c) < self.weak["min_steps"] and float(np.mean(c)) < self.weak["min_conf"]
+        c = self.conf.get(tid)
+        return bool(c) and len(c) < self.weak["min_steps"] and self._mean_conf(c) < self.weak["min_conf"]
+
+    @staticmethod
+    def _mean_conf(c):
+        return c.mean() if isinstance(c, Scores) else float(np.mean(c))
+
+    def _attach_exclusive(self, r, names, prov, bar=None, busy=(), it=None):
+        """_attach_one with what was really seen on screen: the steps together with everybody are counted up to this very
+        step. (_attach_one compares with the pieces as they were at the last regrouping. A track that began after it had
+        no shared step with anybody, so it could take the ID of the player standing beside it: half of all shared IDs.)
+        bar: also decide on a piece with one or two looks, when the evidence is at least this and nobody in busy has the name.
+        it: the entries of a track that is not remembered yet"""
+        from . import groups as G
+        from . import groups_cc as GC
+        from . import pairs
+        st, it = self.state, it or self.T.get(r)
+        if not it:
+            return None
+        pc = G.Piece(r, it, self.fps)
+        if not pc.ok:
+            E = [x[2] for x in it if x[2] is not None]
+            if bar is None or not st or not E:
+                return None
+            pc.S = np.asarray(E, np.float32)
+            pc.mean = G.unit(pc.S.mean(0))
+        if not st:                                 # nobody is known yet
+            return r
+        V, index, PR = st["V"], st["index"], GC.PRM
+        use, pen, never = np.ones(len(V["n"]), bool), np.zeros(len(V["n"])), set()
+        for u, n in self.near.d.get(r, {}).items():
+            i, hard = index.get(u), n > self.excl["soft"]
+            if hard:
+                nm = names.get(u, prov.get(u))
+                if nm is not None:
+                    never.add(nm)                  # names this track cannot have
+            if i is not None:
+                use[i] = not hard
+                pen[i] = PR["pen"]
+        if r in index:
+            use[index[r]] = False
+        ii = np.nonzero(use)[0]
+        if not len(ii):
+            return r
+        nx = len(pc.S)
+        S = pc.S.astype(np.float32)
+        sims = (V["S"] @ S.T)[ii]                  # (pieces, looks, looks of the new one); V["S"][ii] first copied all looks
+        ok = (np.arange(G.NS)[None] < V["ns"][ii][:, None])[:, :, None] & np.ones((1, 1, nx), bool)
+        top3 = np.sort(np.where(ok, sims, -np.inf).reshape(len(ii), -1), axis=1)[:, -3:].mean(1)
+        smean = np.where(ok, sims, 0).reshape(len(ii), -1).sum(1) / ok.reshape(len(ii), -1).sum(1)
+        cm = V["mean"][ii] @ pc.mean.astype(np.float32)
+        a = pc.s <= V["s"][ii]                     # the new one began first (only when it stayed undecided for long)
+        first, last = np.asarray(pc.first, np.float64)[None], np.asarray(pc.last, np.float64)[None]
+        F = pairs.pair_columns(cm, top3, smean, np.where(a, pc.e, V["e"][ii]), np.where(a, V["s"][ii], pc.s),
+                               np.where(a[:, None], last, V["last"][ii]), np.where(a[:, None], V["first"][ii], first),
+                               np.where(a, pc.n, V["n"][ii]), np.where(a, V["n"][ii], pc.n))
+        c = np.clip(self.bank.score(pairs.with_q(F, st["q"])), 1e-4, 1 - 1e-4)
+        s = np.log(c / (1 - c)) - PR["bias"] - pen[ii]
+        tot = {}
+        for nm, v in zip(V["name"][ii].tolist(), (pc.n / 30.0) ** PR["alpha"] * (V["n"][ii] / 30.0) ** PR["alpha"] * s):
+            tot[nm] = tot.get(nm, 0.0) + v
+        best = max(((v, k) for k, v in tot.items() if v > max(bar or 0.0, 0.0) and k not in never), default=None)
+        if best is None or best[1] in busy:        # looks most like somebody in view: his second box or a look-alike. The second
+            return r                               # best name would be a guess, the third look decides
+        self.fit[r] = best[0]
+        return best[1]
+
+    def _unique(self, raw, ids, boxes, first, other=None):
+        """one ID, one box. ids: the identities of the tracks raw, shown at the same step; first(track, name): sort key, the
+        track with the largest one keeps a name that several have. A box that lies in or on that one is a second box of
+        the same character and is left out. Any other gets other(track) if that ID is free, else a temp number. Returns
+        (ids, boxes to show, the ones that did not get their identity)"""
+        show, own = np.ones(len(ids), bool), np.zeros(len(ids), bool)
+        used = set(ids.tolist())
+        if len(used) == len(ids):
+            return ids, show, own
+        ids, by = ids.copy(), {}
+        for k, i in enumerate(ids.tolist()):
+            by.setdefault(i, []).append(k)
+        for nm, ks in by.items():
+            if len(ks) < 2:
+                continue
+            ks.sort(key=lambda k: first(int(raw[k]), nm), reverse=True)
+            kept = [ks[0]]
+            for k in ks[1:]:
+                b, B = boxes[k], boxes[kept]
+                w = np.minimum(b[2], B[:, 2]) - np.maximum(b[0], B[:, 0])
+                h = np.minimum(b[3], B[:, 3]) - np.maximum(b[1], B[:, 1])
+                area = np.minimum((b[2] - b[0]) * (b[3] - b[1]), (B[:, 2] - B[:, 0]) * (B[:, 3] - B[:, 1]))
+                if (np.clip(w, 0, None) * np.clip(h, 0, None) >= self.excl["nested"] * np.maximum(area, 1e-6)).any():
+                    show[k] = False
+                else:
+                    ids[k], own[k] = self._spare(int(raw[k]), used, other), True
+                    kept.append(k)
+        return ids, show, own
+
+    @staticmethod
+    def _spare(r, used, other=None):
+        """an ID for track r while its own is on another box: other(r) if nobody has it, else its temp number"""
+        from .core import TEMP_BASE
+        i = other(r) if other is not None else None
+        if i is None or i in used:
+            i = TEMP_BASE + r
+        used.add(i)
+        return i
+
+    def _unique_now(self, raw, ids, boxes, names):
+        """_unique for the live view. Who showed the ID last keeps it, else the longer track (labeled recordings: right in
+        75% of the cases; the longer track alone 69%). The other one goes on with the ID it showed before, or gets a temp
+        number, and does not get the disputed ID before the next regrouping (another dict of names) has looked at the
+        two: nothing flickers while one of them is missed for a step"""
+        if names is not self.lost_of:
+            self.lost, self.lost_of = {}, names
+        self.n_shown += 1
+
+        def other(r):
+            return self.held[r][0] if r in self.held else None
+
+        self.guess -= names.keys()
+        early = self.excl["early"]
+
+        def first(r, nm):                          # a guess gives way to the owner who was missed for a moment (10 steps)
+            i, step = self.held.get(r, (None, 0))
+            own = r not in self.guess and i == nm and self.n_shown - step <= 10
+            return own, step if i == nm else 0, len(self.T.get(r, ())), self.fit.get(r, 0.0) if early else 0.0, -r
+        gone = np.array([self.lost.get(int(r)) == int(i) for r, i in zip(raw, ids)], bool)
+        if gone.any():
+            ids, used = ids.copy(), set(ids.tolist())
+            for k in np.nonzero(gone)[0]:
+                ids[k] = self._spare(int(raw[k]), used, other)
+        out, show, own = self._unique(raw, ids, boxes, first, other)
+        for k in np.nonzero(own)[0]:
+            self.lost[int(raw[k])] = int(ids[k])
+        for r, i in zip(raw[show].tolist(), out[show].tolist()):
+            self.held[r] = (i, self.n_shown)
+        own |= gone
+        self.counts["other"] += int((own & show).sum())
+        self.counts["dropped"] += int((~show).sum())
+        return out, show, own
+
+    def _shown_now(self, now):
+        """{track: ID} of the tracks that had a box with an ID in the last step with any"""
+        return {r: i for r, (i, step) in self.held.items() if step == self.n_shown and r in self.T and self.T[r][-1][0] >= now - 0.1}
 
     def _attach_one(self, r):
         """attach option: the group a new piece joins (its own id if none), from the last regrouping's pieces"""
@@ -515,13 +720,14 @@ class GroupTracker(BaseTracker):
         best = [(v, k) for k, v in tot.items() if k not in hard_names and v > 0]
         return max(best)[1] if best else r
 
-    def _centred(self, e):
+    def _centred(self, e, count=True):
         e = np.asarray(e, np.float64)
         e = e / (np.linalg.norm(e) + 1e-9)
         if not self.centre:
             return e.astype(np.float32)
-        self.esum = e.copy() if self.esum is None else self.esum + e
-        self.en += 1
+        if count:
+            self.esum = e.copy() if self.esum is None else self.esum + e
+            self.en += 1
         v = e - self.esum / self.en if self.en >= self.centre_min else e
         return (v / (np.linalg.norm(v) + 1e-9)).astype(np.float32)
 
@@ -543,13 +749,34 @@ class GroupTracker(BaseTracker):
             gone += sorted(strong, key=lambda t: self.T[t][-1][0])[:len(strong) - self.max_tracks]
         for t in gone:
             self.frozen[t] = self.names.get(t, t)
+            if self.history_s:
+                self.old.append((now, t))
             del self.T[t]
+            if self.near is not None:
+                self.near.forget(t)
+                self.touched.discard(t)
+                self.held.pop(t, None)
         if gone:
             self.cache.forget(gone)
+        # live (history_s): a forgotten track that no kept frame shows any more needs no name either. They were kept for
+        # good, and every label snapshot held a copy of them all: 1 to 3 GB after ten hours
+        while self.old and self.old[0][0] < now - self.history_s - 15.0:
+            t = self.old.popleft()[1]
+            for d in (self.frozen, self.conf, self.tried, self.fit):
+                d.pop(t, None)
+            self.twin_tried.discard(t)
+            self.guess.discard(t)
+        if self.near is not None:                  # weak tracks that ended do not count for anybody any more
+            for t in [t for t in self.near.d if self._weak(t) and self.T[t][-1][0] < now - 5.0]:
+                self.near.forget(t)
         for t, it in list(self.T.items()):
             if len(it) > self.max_samples:
                 self.T[t] = _thin(it, self.max_samples)
         Tv = {t: list(it) for t, it in self.T.items() if not self._weak(t)}
+        seen = taken = None
+        if self.near is not None:                  # a copy for the thread: the frame loop goes on counting
+            seen = {t: [(u, n) for u, n in self.near.d.get(t, {}).items() if u in Tv] for t in self.touched if t in Tv}
+            self.touched, taken = set(), set(self.frozen.values())
         prev = dict(self.names)
         from .core import TEMP_BASE
         with self._lock:
@@ -557,6 +784,10 @@ class GroupTracker(BaseTracker):
         for t, nm in prov.items():                  # attach: provisional names count for name stability
             if nm < TEMP_BASE:                       # (a provisional temp name never passes to a group)
                 prev.setdefault(t, nm)
+        shown = None
+        if self.near is not None and self.excl["as_shown"]:
+            shown = {t: nm for t, nm in self._shown_now(now).items() if nm < TEMP_BASE}
+            prev.update(shown)                       # what the user saw counts, not what the track was called inside
 
         def work():
             try:
@@ -573,7 +804,10 @@ class GroupTracker(BaseTracker):
             if self.decision == "cc":
                 from . import groups_cc
                 st = {} if self.attach else None
-                names, qual = groups_cc.regroup(Tg, self.model, self.thr, self.cache, prev, self.fps, keep=st)
+                if self.bank is not None:
+                    names, qual = self.bank.regroup(Tg, seen, prev, taken, keep=st, steady=not final, shown=shown)
+                else:
+                    names, qual = groups_cc.regroup(Tg, self.model, self.thr, self.cache, prev, self.fps, keep=st)
             else:
                 st = None
                 names, qual = G.regroup(Tg, self.model, self.thr, self.cache, prev, self.fps)
@@ -584,7 +818,7 @@ class GroupTracker(BaseTracker):
             with self._lock:
                 self.prov = {t: v for t, v in self.prov.items() if t not in names}
             with self._lock:
-                self.snaps.append((now if not final else float("inf"), dict(names)))
+                self.snaps.append((now if not final else float("inf"), names))
             self.last_update_s = time.perf_counter() - t0
 
         if self.background and not final:
@@ -603,6 +837,7 @@ class GroupTracker(BaseTracker):
         o = self.l1.update(x)
         d = np.asarray(x.boxes, np.float32).reshape(-1, 5)
         looks = x.looks if self.looks_from == "looks" else x.embs
+        o, glimpse = o[o[:, 6] != 1], o[o[:, 6] == 1]      # tracks in their very first step (botsort.py, first)
         raw, kal, conf = o[:, 4].astype(int), o[:, :4], o[:, 5]
         di = o[:, 7].astype(int)        # the detection BoT-SORT matched to each track (index into x.boxes); the
         detb = kal.copy()               # best-overlap match used before could give two overlapping tracks one sample
@@ -613,7 +848,13 @@ class GroupTracker(BaseTracker):
                 if looks is not None and len(looks) > j and np.linalg.norm(looks[j]) > 0:
                     look = self._centred(looks[j])
             self.T.setdefault(int(raw[i]), []).append((x.t, kal[i].tolist(), look))
-            self.conf.setdefault(int(raw[i]), []).append(float(conf[i]))
+            r = int(raw[i])
+            if r not in self.conf:
+                self.conf[r] = Scores()
+            self.conf[r].append(float(conf[i]))
+        if self.near is not None and len(raw):
+            self.near.add(raw)
+            self.touched.update(raw.tolist())
         self.frames.append((x.step, x.t, raw, kal, detb, conf))
         if self.history_s and self.frames[0][1] < x.t - self.history_s - 10.0:     # trimmed every 10 s
             cut = x.t - self.history_s
@@ -624,7 +865,17 @@ class GroupTracker(BaseTracker):
         if self.every and x.t >= self.next_t - 1e-9 and (self._job is None or not self._job.is_alive()):
             self._refresh(x.t)
             self.next_t = x.t + (max(self.every, 3 * self.last_update_s) if self.background else self.every)
-        names = self.names
+        names = base = self.names                          # read once: the thread may bring new ones at any moment
+        if self.fresh:                                     # recognized at the first glimpse and still there
+            with self._lock:
+                for r in raw.tolist():
+                    if r in self.fresh:
+                        nm, step, self.fit[r] = self.fresh[r]
+                        self.held[r] = (nm, step)
+                        if r not in names:
+                            self.prov[r] = nm
+                            self.guess.add(r)
+            self.fresh = {}
         if self.twin is not None and self.twin.protos:      # a new piece with a known twin look: temp at once
             from .core import TEMP_BASE
             for r in raw:
@@ -636,17 +887,34 @@ class GroupTracker(BaseTracker):
                     if self.twin.matches(self.T[r]):
                         with self._lock:
                             self.prov[r] = TEMP_BASE + r
+        busy = set()
         if self.attach:
+            again = self.excl is not None and self.excl["again"]
+            early = (self.excl["early"] if self.excl is not None else None) or ()
             with self._lock:
                 prov = dict(self.prov)
+            if early:                                      # the IDs of everybody on screen
+                busy = {names.get(r, prov.get(r)) for r in raw.tolist()} | {self.held[r][0] for r in raw.tolist() if r in self.held}
             for r in raw:
                 r = int(r)
-                if r in names or r in prov or self._weak(r) or self.tried.get(r, 0) >= self.attach_at:
+                last = self.tried.get(r, 0)
+                if r in names or r in prov or self._weak(r) or (last >= self.attach_at and not again):
                     continue
                 nl = sum(1 for e in self.T[r] if e[2] is not None)
-                if nl >= self.attach_at:
-                    self.tried[r] = self.attach_at
-                    nm = self._attach_one(r)
+                bar = early[nl] if 0 < nl < min(len(early), self.attach_at) else None
+                if (nl >= self.attach_at or bar is not None) and nl > last:
+                    self.tried[r] = nl
+                    if self.near is None:
+                        nm = self._attach_one(r)
+                    else:
+                        nm = self._attach_exclusive(r, names, prov, bar, busy if bar is not None else ())
+                        if (again or bar is not None) and nm == r:
+                            nm = None                      # nobody known: ask again at the next look
+                        if nm is not None:
+                            prov[r] = nm                   # the next new track of this step must know it
+                            busy.add(nm)
+                            if bar is not None:
+                                self.guess.add(r)
                     if nm is not None:
                         with self._lock:
                             self.prov[r] = nm
@@ -659,16 +927,51 @@ class GroupTracker(BaseTracker):
                         names[r] = nm
         show = np.array([not self._weak(int(r)) and (not self.hide_undecided or int(r) in names) for r in raw], bool)
         ids = np.array([names.get(int(r), int(r)) for r in raw], int)
+        settled = np.array([int(r) in (base if self.excl is not None and self.excl["early"] else names) for r in raw], bool)
+        own = np.zeros(len(raw), bool)
+        wait = ~show & np.array([not self._weak(int(r)) for r in raw], bool)       # somebody is there, but who?
+        if self.near is not None and show.any():
+            k = np.nonzero(show)[0]
+            ids[k], keep, own[k] = self._unique_now(raw[k], ids[k], detb[k], base)
+            show[k[~keep]] = False
+            settled &= ~own
         if self.conf_model is not None and len(raw):
             q = self.conf_model.predict_proba(self.conf_features(raw, x.t))[:, 1]
         else:
             q = np.array([self._conf_of(int(r)) for r in raw], np.float64)
-        if self.twin is not None and len(ids):
+        if len(ids):
             from .core import TEMP_BASE
-            q[ids >= TEMP_BASE] = np.nan                    # temp: no remembered identity to be right or wrong about
+            q[(ids >= TEMP_BASE) | own] = np.nan            # temp: no remembered identity to be right or wrong about
         b = detb if self.det_boxes else kal
-        return Tracks(ids[show], b[show], conf[show], raw[show], np.array([int(r) in names for r in raw], bool)[show],
-                      x.step, x.t, q[show])
+        out = Tracks(ids[show], b[show], conf[show], raw[show], settled[show], x.step, x.t, q[show],
+                     waiting=np.c_[b[wait], conf[wait], raw[wait]].reshape(-1, 6))
+        return self._glimpsed(out, glimpse, d, looks, names, busy) if len(glimpse) else out
+
+    def _glimpsed(self, out, rows, d, looks, names, busy):
+        """tracks in their very first step: whoever is clearly recognized is shown at once, if nobody on screen has that ID. The
+        glimpse is not remembered (people come into view cut off or half hidden) and half of these tracks end right here"""
+        early, found = self.excl["early"] if self.attach and self.excl is not None else None, []
+        for k, row in enumerate(rows):
+            r, j = int(row[4]), int(row[7])
+            if not early or looks is None or not 0 <= j < min(len(d), len(looks)) or not np.linalg.norm(looks[j]) > 0:
+                continue
+            nm = self._attach_exclusive(r, names, {}, early[0], busy, [(out.t, row[:4].tolist(), self._centred(looks[j], count=False))])
+            if nm is not None and nm != r:
+                found.append((self.fit.pop(r), -k, nm))
+        used, at = set(out.ids.tolist()), {}
+        for v, k, nm in sorted(found, reverse=True):       # two with one name: the clearer one
+            if nm not in used:
+                used.add(nm)
+                at[-k] = (nm, v)
+        b = np.array([d[int(x[7]), :4] if self.det_boxes and 0 <= int(x[7]) < len(d) else x[:4] for x in rows], np.float64)
+        show = np.array([k in at for k in range(len(rows))])
+        if show.any() and not len(out):
+            self.n_shown += 1
+        self.fresh = {int(rows[k, 4]): (nm, self.n_shown, v) for k, (nm, v) in at.items()}
+        w = np.c_[b, rows[:, 5], rows[:, 4]][~show]
+        return Tracks(np.r_[out.ids, [at[k][0] for k in sorted(at)]].astype(np.int64), np.r_[out.boxes, b[show]], np.r_[out.conf, rows[show, 5]],
+                      np.r_[out.raw, rows[show, 4]].astype(np.int64), np.r_[out.settled, np.zeros(show.sum(), bool)].astype(bool), out.step, out.t,
+                      np.r_[out.id_conf, np.full(show.sum(), np.nan)], waiting=np.r_[out.waiting, w])
 
     CONF_FEATS = ["inside", "other", "alone", "group_pieces", "age", "piece_s", "raw_conf", "grouped"]
 
@@ -681,10 +984,10 @@ class GroupTracker(BaseTracker):
             r = int(r)
             inside, other = self.qual.get(r, (np.nan, np.nan))
             it = self.T.get(r, [])
-            c = self.conf.get(r, [])
+            c = self.conf.get(r)
             rows.append([inside, other, float(np.isnan(inside)), float(size.get(self.names.get(r, r), 0)),
                          t - it[0][0] if it else 0.0, it[-1][0] - it[0][0] if it else 0.0,
-                         float(np.mean(c)) if c else 0.0, float(r in self.names)])
+                         self._mean_conf(c) if c else 0.0, float(r in self.names)])
         return np.array(rows, np.float64).reshape(-1, len(self.CONF_FEATS))
 
     def _conf_of(self, r):
@@ -707,6 +1010,10 @@ class GroupTracker(BaseTracker):
                 self.snaps[min(int(np.searchsorted(times, t + delay - 1e-9)), len(self.snaps) - 1)][1]
             show = np.array([not self._weak(int(r)) for r in raw], bool)
             ids = np.array([mp.get(int(r), int(r)) for r in raw], int)
+            if self.near is not None and show.any():
+                k = np.nonzero(show)[0]
+                ids[k], keep, _ = self._unique(raw[k], ids[k], detb[k], lambda r, nm: (len(self.conf.get(r, ())), -r))
+                show[k[~keep]] = False
             b = detb if self.det_boxes else kal
             out.append(Tracks(ids[show], b[show], conf[show], raw[show], np.ones(int(show.sum()), bool), step, t))
         return out

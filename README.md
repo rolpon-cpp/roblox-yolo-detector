@@ -214,7 +214,7 @@ The first run of `starfish_plus_fast` builds TensorRT engines for your GPU in `m
 
 <details><summary>Live tracking at 120 frames a second</summary>
 
-[`examples/track_live.py`](examples/track_live.py) draws every character's box and ID over the Roblox window, up to 120 frames a second. It runs the same tracker through `rblx_track.fast.FastPipeline` (config `starfish_plus_120`): about 3 ms a frame at 1440p on an RTX 5080, with the identity grouping in its own process so it never freezes the boxes. It needs Windows, an NVIDIA GPU, TensorRT and CuPy.
+[`examples/track_live.py`](examples/track_live.py) draws every character's box and ID over the Roblox window, up to 120 frames a second. It runs Starfish+ through `rblx_track.fast.FastPipeline` (config `starfish_plus_120`): about 3 ms a frame at 1440p on an RTX 5080, with the identity grouping in its own process so it never freezes the boxes. It needs Windows, an NVIDIA GPU, TensorRT and CuPy.
 
 ```bash
 python examples/track_live.py                 # start Roblox first; F6 quits
@@ -453,20 +453,21 @@ Measured with `model.predict`, which reads up to about 1 point below `yolo val` 
 - The recordings come from several games and were never used for training. Settings were chosen on other clips and on hand-checked YouTube gameplay. Both sets were scored several times during development, so read the numbers as slightly optimistic.
 - The baseline uses the same detector and the same frame-to-frame tracker, so the gap shows what recognizing returning players adds.
 - The table uses Orca boxes. `starfish_plus_eagle_orca` adds Eagle's confident boxes (0.5+) where Orca has none, which finds characters Orca misses, but tracks about as well: run end to end from the videos, its mean per-clip final IDF1 over both sets is 83.4 against 82.7 with Orca alone (live labels 80.3 against 79.7), within noise, at about a quarter of the speed. Eagle's boxes alone (`starfish_plus_eagle`) tracked worse (76.1): its extra weak boxes split players into more pieces than the grouping step was trained on.
+- `starfish_plus_120` has had extra rules for unique and steadier IDs since late December 2026. It has not been scored again on the recordings in this table. On a deliberately hard Roblox Studio video with exact ground truth (30 seconds on each of 10 maps), its IDF1 went from 31.0 to 33.7 with live labels and from 37.3 to 40.6 with final labels. On 36 minutes of unlabeled gameplay, steps in which one ID was on two boxes went from 2,464 to 0.
 - How hard a clip is varies a lot. On single clips run from this repository, a calm clip with 10 players scores 86, while a crowded 14-player fight scores 54.
 
 <details><summary>Speed</summary>
 
 | Setup | What runs | 1280x720 video | 2560x1440 video |
 |---|---|---|---|
-| `starfish_plus_120` | live use: the same tracker through `rblx_track.fast` (recorded CUDA graphs, identity grouping in its own process) | | 120 fps, about 3 ms a frame |
+| `starfish_plus_120` | live use: Starfish+ through `rblx_track.fast` (recorded CUDA graphs, identity grouping in its own process), with extra rules for steadier IDs | | 120 fps, about 3 ms a frame |
 | `starfish_plus_fast` | TensorRT FP16 engines, frames prepared on the GPU, camera motion in a parallel thread | 54 to 75 fps | about 54 fps |
 | `starfish_plus` | PyTorch, no TensorRT needed | about 21 fps | not measured |
 | `starfish_plus_eagle_orca` | offline: Orca plus Eagle as TensorRT FP16 engines (video mode, a full pass every 10th frame) | about 3 to 8 fps | about 4 fps |
 
 Measured end to end on an RTX 5080 with a Ryzen 9 9900X, decoding the video included. `starfish_plus_fast` and `starfish_plus` give the same IDs within noise. The tracker was tuned at 30 frames per second: `run_video` picks frames at that rate, and the screen mode of `track_video.py` is capped at 30 by default. When the game runs on the same GPU, expect lower numbers.
 
-`starfish_plus_120` was measured on live 2560x1440 frames at 120 frames a second: 2.9 ms a frame on average, the slowest 6.6 ms, none over the 8.3 ms a frame has at 120. With the game running on the same PC it took about 3.3 ms a frame and the game kept its frame rate. In very crowded scenes (about 30 characters) about 1% of frames take longer than 8.3 ms. Every frame gets the detector and fresh boxes; 30 times a second, the rate the tracker was tuned at, a frame also gets the matching and identity work, and the frames in between keep their IDs by box overlap. Its IDs score the same as `starfish_plus_fast` within noise. On a slower GPU, expect fewer frames a second: the detector alone takes 1.3 ms of GPU time a frame on an RTX 5080.
+`starfish_plus_120` was measured on live 2560x1440 frames at 120 frames a second: 2.9 ms a frame on average, the slowest 6.6 ms, none over the 8.3 ms a frame has at 120. With the game running on the same PC it took about 3.3 ms a frame and the game kept its frame rate. In very crowded scenes (about 30 characters) about 1% of frames take longer than 8.3 ms. Every frame gets the detector and fresh boxes; 30 times a second, the rate the tracker was tuned at, a frame also gets the matching and identity work, and the frames in between keep their IDs by box overlap. On a slower GPU, expect fewer frames a second: the detector alone takes 1.3 ms of GPU time a frame on an RTX 5080.
 
 </details>
 
@@ -552,6 +553,7 @@ Set `optimizer` explicitly: the `auto` setting picks different optimizers depend
 | Dec 2026 | Starfish+ tracker released, with its models, a tracking script and a live screen mode. |
 | Dec 2026 | Fast Eagle: the same ensemble as TensorRT FP16 engines, 0.24 to 0.81 s per frame instead of 5.7 s at about the same accuracy, plus a video mode. An offline tracker config adds Eagle's boxes for characters Orca misses. |
 | Dec 2026 | Live tracking at 120 frames a second (`starfish_plus_120`, `examples/track_live.py`): about 3 ms a frame instead of 12, with the same IDs. The tracker's memory now forgets sub-second pieces first in long crowded sessions. The detection overlay sends only changed parts of its window and no longer takes the keyboard focus. |
+| Dec 2026 | `starfish_plus_120` updated: an ID is never on two boxes at once, IDs change less often, and characters are followed through fast movement and camera jerks. New: `Tracks.waiting`, the characters that have no ID yet. |
 
 </details>
 

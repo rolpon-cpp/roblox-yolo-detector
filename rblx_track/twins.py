@@ -64,6 +64,43 @@ def is_twin(s, prm):
             and s["cos_q"] >= prm["frame_q_thr"] and s["cos_med"] >= prm["med_thr"] and s["mean_cos"] >= prm["mean_thr"])
 
 
+class _View:
+    """piece_view of a piece that keeps growing: only the new entries are added (every piece was
+    read again from its first entry at every regrouping, which had become half of the regrouping time)"""
+    __slots__ = ("n", "first", "last", "d", "sum", "hs", "mean", "h")
+
+    def __init__(self):
+        self.n, self.d, self.sum, self.hs, self.mean, self.h = 0, {}, None, {}, None, 0.0
+        self.first = self.last = None
+
+    def update(self, it):
+        """it: the piece's entries. False when entries this view has read are gone (a thinned piece): make a new view"""
+        n = self.n
+        if n and (len(it) < n or it[0][0] != self.first or it[n - 1][0] != self.last):
+            return False
+        if len(it) == n:
+            return True
+        new = {}
+        for t, b, e in it[n:]:
+            if e is not None:
+                new[int(round(t * 1000))] = (b, e)
+        self.n, self.first, self.last = len(it), it[0][0], it[-1][0]
+        if not new:
+            return True
+        if any(k in self.d for k in new):              # two entries within one millisecond: the later one counts
+            self.d.update(new)
+            self.sum = np.array([v[1] for v in self.d.values()], np.float64).sum(0)
+        else:
+            self.d.update(new)
+            s = np.array([v[1] for v in new.values()], np.float64).sum(0)
+            self.sum = s if self.sum is None else self.sum + s
+        for k, (b, _) in new.items():
+            self.hs[k] = b[3] - b[1]
+        self.mean = _unit(self.sum / len(self.d))
+        self.h = float(np.median(list(self.hs.values())))
+        return True
+
+
 class TwinFinder:
     """keeps the temp pieces and the looks of the twins found so far, across regroupings"""
 
@@ -73,37 +110,48 @@ class TwinFinder:
         self.protos = []           # mean looks of twin pieces
         self.pairs = []            # (tid a, tid b, stats) of the twin pairs found
         self._seen = {}            # (a, b) -> (lengths) of pairs already checked, to skip unchanged ones
+        self._views = {}           # tid -> _View
+
+    def _view(self, t, it):
+        v = self._views.get(t)
+        if v is None or not v.update(it):
+            v = self._views[t] = _View()
+            v.update(it)
+        return v
 
     def update(self, T):
         """T: {tid: [(t, box, look or None), ...]}; returns the set of temp piece ids"""
         prm = self.prm
+        for t in [t for t in self._views if not T.get(t) or t in self.temp]:
+            del self._views[t]
+        self._seen = {k: v for k, v in self._seen.items() if k[0] in T and k[1] in T}
         views = {}
         for t, it in T.items():
             if t in self.temp or not it:
                 continue
-            v = piece_view(it)
-            if v[1] is not None:
-                views[t] = (v, it[0][0], it[-1][0])
-        ids = sorted(views)
-        for i, a in enumerate(ids):
-            (va, sa, ea) = views[a]
-            if len(va[0]) < prm["min_looks"] or va[2] < prm["min_h"]:
-                continue
-            for b in ids[i + 1:]:
-                (vb, sb, eb) = views[b]
-                if sa > eb or sb > ea or len(vb[0]) < prm["min_looks"] or vb[2] < prm["min_h"]:
-                    continue
+            v = self._view(t, it)
+            if v.mean is not None:
+                views[t] = ((v.d, v.mean, v.h), it[0][0], it[-1][0])
+        ids = [t for t in sorted(views) if len(views[t][0][0]) >= prm["min_looks"] and views[t][0][2] >= prm["min_h"]]
+        if len(ids) > 1:
+            # all pairs at once: on screen at overlapping times and alike on average; almost every pair stops here
+            M = np.array([views[t][0][1] for t in ids])
+            s, e = np.array([views[t][1] for t in ids]), np.array([views[t][2] for t in ids])
+            near = (s[:, None] <= e[None]) & (s[None] <= e[:, None]) & (M @ M.T >= prm["mean_thr"] - 1e-9)
+            for i, j in np.argwhere(np.triu(near, 1)).tolist():
+                a, b = ids[i], ids[j]
+                va, vb = views[a][0], views[b][0]
                 if float(np.dot(va[1], vb[1])) < prm["mean_thr"]:
-                    continue                      # cheap reject first: almost every pair stops here
+                    continue
                 key, ln = (a, b), (len(va[0]), len(vb[0]))
                 if self._seen.get(key) == ln:
                     continue
                 self._seen[key] = ln
-                s = pair_stats(va, vb)
-                if is_twin(s, prm):
-                    self.pairs.append((a, b, s))
+                st = pair_stats(va, vb)
+                if is_twin(st, prm):
+                    self.pairs.append((a, b, st))
                     self.temp.update((a, b))
-                    self.protos += [va[1], vb[1]]
+                    self.protos = [*self.protos, va[1], vb[1]]       # a new list: the frame loop reads it meanwhile
         if self.protos:
             P = np.array(self.protos)
             for t, (v, _, _) in views.items():

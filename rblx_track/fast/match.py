@@ -7,7 +7,8 @@ make_matcher("library"): the BoT-SORT of Ultralytics exactly as the old pipeline
 Another matcher needs the same two methods (update, reset).
 
 update(boxes (N, 5), embs (N, 512), warp 2x3, frame shape) -> rows (M, 8): x1 y1 x2 y2 track_id score cls
-detection_index, one row per track matched in this frame."""
+detection_index, one row per track matched in this frame. One more keyword (cut, see botsort.py) only comes when the
+config turns it on."""
 from __future__ import annotations
 
 from ..core import FrameInput
@@ -27,7 +28,7 @@ class LibraryMatcher:
         from ..trackers import BotSortLayer
         self.layer = BotSortLayer(**self.cfg)
 
-    def update(self, boxes, embs, warp, shape):
+    def update(self, boxes, embs, warp, shape, **_):
         return self.layer.update(FrameInput(boxes=boxes, embs=embs, warp=warp, image=_Shape(shape), step=0, t=0.0))
 
 

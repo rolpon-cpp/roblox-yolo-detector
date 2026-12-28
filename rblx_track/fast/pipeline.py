@@ -27,7 +27,7 @@ import time
 import numpy as np
 
 from ..core import Tracks, load_config
-from .camera import make_camera
+from .camera import jumped, make_camera
 from .gpu import GpuFrontend
 
 PARTS = ("start", "camera", "detect", "embed", "match", "labels")
@@ -71,7 +71,10 @@ class FastPipeline:
         self.cfg = cfg
         self.rate = float(rate or cfg.get("rate", 120))
         icfg = load_config(cfg["identity"])
-        icfg.update(identity_overrides or {})
+        # identity_set: identity settings of this pipeline on top of the "identity" config, so that the 30 a second path,
+        # which reads the same config, stays as it was
+        identity_set = dict(cfg.get("identity_set") or {}, **(identity_overrides or {}))
+        icfg.update(identity_set)
         bs = dict(icfg.get("botsort") or {})
         # match_rate (two-rate mode): BoT-SORT, the appearance model, the camera estimate and the identity samples run
         # this many times a second (30: exactly the rate the tracker was tuned at); the frames in between get the
@@ -89,6 +92,10 @@ class FastPipeline:
         self.answer_wait = float(cfg.get("answer_wait_ms") or 0.0) / 1000.0
         self.link_iou, self.link_conf = float(cfg.get("link_iou", 0.3)), float(cfg.get("link_conf", 0.1))
         self._prev_rows = np.zeros((0, 8))
+        if (matcher or cfg.get("matcher") or "fast") == "fast":
+            for k in ("still", "alike", "far", "sway", "first", "cut"):      # rules the library does not have (botsort.py)
+                if cfg.get(k) is not None:
+                    bs[k] = cfg[k]
         if matcher is None:
             from .match import make_matcher
             matcher = make_matcher(cfg.get("matcher"), **bs)
@@ -102,7 +109,11 @@ class FastPipeline:
         self.fe = frontend or GpuFrontend(**eng)
         self.camera = make_camera(camera if camera is not None else cfg.get("camera"))
         self.det_boxes = bool(icfg.get("detector_boxes", True))
-        io = dict(identity_overrides or {}, fps=self.id_fps)
+        self.apart = None                    # keep_apart.py: one box over two tracked characters is split again
+        if cfg.get("keep_apart") is not None:
+            from ..keep_apart import KeepApart
+            self.apart = KeepApart(**cfg["keep_apart"])
+        io = dict(identity_set, fps=self.id_fps)
         io["history_s"] = None if history else cfg.get("history_s", 60.0)
         self.sync = sync
         if sync:
@@ -115,6 +126,7 @@ class FastPipeline:
         self._next_sample = 0.0      # time of the next identity sample
         self.samples = 0
         self.labels = {}             # raw track id -> (identity, settled, id confidence), from the newest answer
+        self.left_out = set()        # tracks without a label on purpose: second box of a shown character, faint ones
         self.label_step = -1
         self._pending = None         # the sample whose looks are still being computed
         self._look_use = None        # which detections of that sample got a look (None: all)
@@ -158,12 +170,14 @@ class FastPipeline:
         return FrameSlots(self.fe)
 
     def reset(self):
+        if self.apart is not None:
+            self.apart.reset()
         self._flush(wait=True)
         self.matcher.reset()
         self.camera.reset()
         self.identity.reset()
         self.step, self.labels, self.label_step, self._pending = 0, {}, -1, None
-        self._next_sample, self.samples = 0.0, 0
+        self._next_sample, self.samples, self.left_out = 0.0, 0, set()
         self._prev_rows = np.zeros((0, 8))
 
     # ---------------------------------------------------------------------------------------------------- one frame
@@ -184,8 +198,9 @@ class FastPipeline:
             self.identity.send(step, t, rows, boxes, looks)
 
     def _apply(self, step, lab):
-        raw, ids, settled, q = lab
+        raw, ids, settled, q = lab[:4]
         self.labels = {int(r): (int(i), bool(s), float(c)) for r, i, s, c in zip(raw, ids, settled, q)}
+        self.left_out = set(np.asarray(lab[4]).tolist()) if len(lab) > 4 else set()
         self.label_step = step
 
     def __call__(self, frame, t=None) -> Tracks:
@@ -214,6 +229,8 @@ class FastPipeline:
             warp = self.camera(g, sc)        # processor work while the GPU runs the detector
         t2 = time.perf_counter()
         boxes = fe.boxes()
+        if self.apart is not None:
+            boxes = self.apart(boxes, warp)[0]
         t3 = time.perf_counter()
         # Detections at or under the matcher's lowest score are never matched to a track, so neither their appearance
         # embedding nor their look is ever read: leave them out (a crowded frame has many; frames with about 30
@@ -232,7 +249,10 @@ class FastPipeline:
                 fe.start_looks(boxes[use, :4])
         self._look_use = use
         t4 = time.perf_counter()
-        rows = self.matcher.update(boxes, embs, warp, frame.shape)
+        more = {}
+        if getattr(self.matcher, "cut", None) is not None:
+            more["cut"] = jumped(self.camera)
+        rows = self.matcher.update(boxes, embs, warp, frame.shape, **more)
         t5 = time.perf_counter()
         if sample:
             self._pending = (step, t, rows, boxes)
@@ -288,6 +308,8 @@ class FastPipeline:
         fe.start(frame, gray=False)
         t1 = time.perf_counter()
         boxes = fe.boxes()
+        if self.apart is not None:
+            boxes = self.apart(boxes, look_only=True)[0]
         t3 = time.perf_counter()
         rows = self._link(self._prev_rows, boxes)
         self._prev_rows = rows
@@ -345,16 +367,21 @@ class FastPipeline:
         raw = rows[:, 4].astype(np.int64)
         got = [lab.get(int(r)) for r in raw]
         show = np.array([x is not None for x in got], bool)
-        if not show.any():
-            return Tracks.empty(step, t)
         b = rows[:, :4].copy()
         if self.det_boxes and len(boxes):
             di = rows[:, 7].astype(np.int64)
             ok = (di >= 0) & (di < len(boxes))
             b[ok] = boxes[di[ok], :4]
+        # tracks that nobody could put a name to yet: somebody is there (Tracks.waiting), the ID follows
+        wait = np.array([x is None and int(r) not in self.left_out for x, r in zip(got, raw)], bool)
+        w = np.c_[b[wait], rows[wait, 5], raw[wait]]
+        if not show.any():
+            out = Tracks.empty(step, t)
+            out.waiting = w
+            return out
         got = [x for x in got if x is not None]
         return Tracks(np.array([x[0] for x in got], np.int64), b[show], rows[show, 5], raw[show],
-                      np.array([x[1] for x in got], bool), step, t, np.array([x[2] for x in got], np.float64))
+                      np.array([x[1] for x in got], bool), step, t, np.array([x[2] for x in got], np.float64), waiting=w)
 
     # ---------------------------------------------------------------------------------------------------- after
     def finish(self):
